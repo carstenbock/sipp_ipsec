@@ -259,34 +259,27 @@ int IPSecManager::setup_security_associations(IPSecParams &params)
     }
 
     /*
-     * SA 2: P-CSCF:port_ps -> UE:port_uc  (inbound, responses from server)
+     * SA 2: P-CSCF -> UE:port_uc  (inbound, responses from server)
      * The UE allocated spi_uc for traffic arriving at its client port.
+     * SA lookup is by SPI, so the remote source port stays out of the
+     * selector. NO inbound policy is installed for this direction: a
+     * policy would silently drop any response the P-CSCF sends
+     * unprotected (its tunnel can be down while the signaling still
+     * flows), and with no policy both ESP-decapsulated and plaintext
+     * inbound packets are accepted.
      */
-    if (setup_sa_pair(params, remote, local, params.port_ps, params.port_uc, params.spi_uc) < 0) {
-        WARNING("Failed to create SA: P-CSCF:port_ps -> UE:port_uc");
-        return -1;
-    }
-
-    /* Policy for SA 2: inbound */
-    if (setup_policy_pair(params, remote, local, params.port_ps, params.port_uc,
-                          params.spi_uc, XFRM_POLICY_IN) < 0) {
-        WARNING("Failed to create policy: P-CSCF:port_ps -> UE:port_uc (in)");
+    if (setup_sa_pair(params, remote, local, 0, params.port_uc, params.spi_uc) < 0) {
+        WARNING("Failed to create SA: P-CSCF -> UE:port_uc");
         return -1;
     }
 
     /*
-     * SA 3: P-CSCF:port_pc -> UE:port_us  (inbound requests from P-CSCF client)
-     * The UE allocated spi_us for traffic arriving at its server port.
+     * SA 3: P-CSCF -> UE:port_us  (inbound requests from P-CSCF, e.g. MT
+     * INVITE). The UE allocated spi_us for traffic arriving at its server
+     * port; remote sport is wildcarded and, like SA 2, no inbound policy.
      */
-    if (setup_sa_pair(params, remote, local, params.port_pc, params.port_us, params.spi_us) < 0) {
-        WARNING("Failed to create SA: P-CSCF:port_pc -> UE:port_us");
-        return -1;
-    }
-
-    /* Policy for SA 3: inbound */
-    if (setup_policy_pair(params, remote, local, params.port_pc, params.port_us,
-                          params.spi_us, XFRM_POLICY_IN) < 0) {
-        WARNING("Failed to create policy: P-CSCF:port_pc -> UE:port_us (in)");
+    if (setup_sa_pair(params, remote, local, 0, params.port_us, params.spi_us) < 0) {
+        WARNING("Failed to create SA: P-CSCF -> UE:port_us");
         return -1;
     }
 
@@ -307,7 +300,7 @@ int IPSecManager::setup_security_associations(IPSecParams &params)
     }
 
     params.state = IPSEC_STATE_SA_ESTABLISHED;
-    LOG_MSG("IPSec SAs established successfully (4 SA pairs + 4 policies)\n");
+    LOG_MSG("IPSec SAs established successfully (4 SAs + 2 outbound policies; no inbound policies: unprotected P-CSCF replies must pass)\n");
     return 0;
 }
 
@@ -316,7 +309,12 @@ int IPSecManager::teardown_security_associations(IPSecParams &params)
     if (!initialized_)
         return -1;
 
-    if (params.state < IPSEC_STATE_SA_ESTABLISHED)
+    /* Best effort regardless of state: a setup that failed part way can
+     * still have created some entries, and anything left behind poisons a
+     * later registration with the same ports (the P-CSCF reuses its small
+     * SPI values). Missing entries are tolerated. Skip when no Security-
+     * Server was parsed yet: the remote IP would be empty. */
+    if (params.state < IPSEC_STATE_PARAMS_ALLOCATED || !params.remote_ip[0])
         return 0;
 
     const char *local = params.local_ip;
@@ -325,10 +323,9 @@ int IPSecManager::teardown_security_associations(IPSecParams &params)
 
     LOG_MSG("Tearing down IPSec SAs\n");
 
-    /* Delete policies first, then SAs */
+    /* Delete policies first, then SAs. Only the two outbound policies exist
+     * (see setup_security_associations: no inbound policies are installed). */
     errors += (xfrm_del_policy(local, remote, params.port_uc, params.port_ps, params.proto, XFRM_POLICY_OUT) < 0);
-    errors += (xfrm_del_policy(remote, local, params.port_ps, params.port_uc, params.proto, XFRM_POLICY_IN) < 0);
-    errors += (xfrm_del_policy(remote, local, params.port_pc, params.port_us, params.proto, XFRM_POLICY_IN) < 0);
     errors += (xfrm_del_policy(local, remote, params.port_us, params.port_pc, params.proto, XFRM_POLICY_OUT) < 0);
 
     errors += (xfrm_del_sa(local, remote, params.spi_ps, params.proto) < 0);

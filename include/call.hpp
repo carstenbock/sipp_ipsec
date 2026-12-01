@@ -339,6 +339,7 @@ protected:
     int  ipsec_activate_sas();
     void ipsec_teardown_sas();
     int  ipsec_rebind_socket();
+    void ipsec_bind_protected_sockets_early();
     /* This call's own source address inside its tunnel (SWu inner address,
      * or the UE address of its S8 PDN connection), or nullptr */
     const char *tunnel_ip();
