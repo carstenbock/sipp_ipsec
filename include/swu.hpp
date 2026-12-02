@@ -65,6 +65,30 @@ void swu_fips186_prf(const uint8_t mk[20], uint8_t *out, size_t len);
 /* IKEv2 prf+ with PRF_HMAC_SHA2_256 (RFC 7296 §2.13) */
 SwuBytes swu_prf_plus(const SwuBytes &key, const SwuBytes &seed, size_t len);
 
+/* RFC 8784 section 3: mix a post-quantum preshared key into the keys of
+ * the initial IKE SA. SK_d = prf+(PPK, SK_d'), and the same for SK_pi and
+ * SK_pr; each keeps its length. */
+void swu_apply_ppk(const SwuBytes &ppk, SwuBytes &sk_d, SwuBytes &sk_pi, SwuBytes &sk_pr);
+
+/* Hex digits to bytes; false on an odd length or a non-hex character */
+bool swu_unhex(const std::string &hex, SwuBytes &out);
+
+/* ETSI GS QKD 014 key delivery, master SAE side ("Get key", clause 5.3) */
+struct SwuQkdConfig {
+    std::string kme;        /* https://host[:port] */
+    std::string sae;        /* our SAE ID (the one our client certificate carries) */
+    std::string slave_sae;  /* SAE ID of the ePDG */
+    std::string cert, key, ca;  /* PEM files for mutual TLS */
+};
+/* Ask the KME for one 256-bit key for slave_sae. Blocks until the KME
+ * answers (5 s per read or write). False with a reason in err otherwise. */
+bool swu_qkd_get_key(const SwuQkdConfig &q, std::string &key_id, SwuBytes &key,
+                     std::string &err);
+/* First key of a "Key container" (clause 6.3) */
+bool swu_qkd_parse_key_container(const std::string &json, std::string &key_id, SwuBytes &key);
+/* SAE ID as a URL path segment */
+std::string swu_qkd_url_encode(const std::string &s);
+
 /* --- Session ------------------------------------------------------------ */
 
 enum SwuState {
@@ -90,6 +114,13 @@ struct SwuConfig {
                                P-CSCF for it (GSMA IR.92), 4 or 6 */
     uint8_t k[16];
     uint8_t opc[16];
+    /* RFC 8784 post-quantum preshared key; an empty ppk_id means none */
+    std::string ppk_id;     /* identifier sent as PPK_ID_FIXED */
+    SwuBytes ppk;
+    bool ppk_fallback = false;  /* also send NO_PPK_AUTH and accept an SA
+                                   without the PPK (the PPK is optional) */
+    bool ppk_qkd = false;   /* fetch ppk and its key ID from the KME in qkd */
+    SwuQkdConfig qkd;
 };
 
 class SwuSession {
@@ -184,6 +215,8 @@ private:
 
     bool natt_;                 /* moved to UDP 4500 (after IKE_SA_INIT) */
     bool device_identity_asked_ = false;  /* the ePDG sent N(DEVICE_IDENTITY) */
+    bool use_ppk_ = false;      /* both sides sent N(USE_PPK), RFC 8784 */
+    SwuBytes sk_d0_, sk_pi0_, sk_pr0_;  /* the keys without the PPK, for the fallback */
     std::string outer_local_;
     uint16_t outer_port_;
     std::string inner_ip_, pcscf_;          /* IPv4 */

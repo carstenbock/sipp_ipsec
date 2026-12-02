@@ -5874,10 +5874,33 @@ call::T_ActionResult call::executeAction(const char* msg, message* curmsg)
             }
             {
                 std::vector<std::string> parts = split(createSendingMessage(currentAction->getMessage(3)), ';');
-                parts.resize(3);
+                parts.resize(7);
                 cfg.apn = parts[0];
                 cfg.pdn_type = parts[1] == "ipv6" ? 2 : parts[1] == "ipv4v6" ? 3 : 1;
                 cfg.sip_family = parts[2] == "ipv6" ? 6 : parts[2] == "ipv4" ? 4 : 0;
+                /* RFC 8784 post-quantum preshared key */
+                cfg.ppk_fallback = parts[5] == "true";
+                if (parts[6] == "qkd014") {
+                    if (!swu_qkd_kme || !swu_qkd_sae || !swu_qkd_epdg_sae ||
+                        !swu_qkd_cert || !swu_qkd_key || !swu_qkd_ca) {
+                        ERROR("<swu_attach ppk_source=\"qkd014\"> needs -swu_qkd_kme, -swu_qkd_sae, "
+                              "-swu_qkd_epdg_sae, -swu_qkd_cert, -swu_qkd_key and -swu_qkd_ca");
+                    }
+                    cfg.ppk_qkd = true;
+                    cfg.qkd.kme = swu_qkd_kme;
+                    cfg.qkd.sae = swu_qkd_sae;
+                    cfg.qkd.slave_sae = swu_qkd_epdg_sae;
+                    cfg.qkd.cert = swu_qkd_cert;
+                    cfg.qkd.key = swu_qkd_key;
+                    cfg.qkd.ca = swu_qkd_ca;
+                } else if (!parts[6].empty() && parts[6] != "static") {
+                    ERROR("<swu_attach>: ppk_source is \"static\" or \"qkd014\"");
+                } else if (!parts[3].empty() || !parts[4].empty()) {
+                    cfg.ppk_id = parts[3];
+                    if (cfg.ppk_id.empty() || !swu_unhex(parts[4], cfg.ppk) || cfg.ppk.size() < 32) {
+                        ERROR("<swu_attach>: ppk_id and ppk (hex, 32 bytes or more) go together");
+                    }
+                }
             }
             swu = new SwuSession(cfg);
             swu->start();

@@ -1655,7 +1655,8 @@ void scenario::parseAction(CActions *actions)
             tmpAction->setMessage(xp_get_string("identity", actionElem), 0);
             tmpAction->setMessage(xp_get_string("k", actionElem), 1);
             tmpAction->setMessage(xp_get_string("opc", actionElem), 2);
-            /* Slot 3: "<apn>;<pdn_type>;<sip_family>", the last two optional */
+            /* Slot 3: "<apn>;<pdn_type>;<sip_family>;<ppk_id>;<ppk>;<ppk_fallback>;<ppk_source>",
+             * all but the first optional */
             {
                 /* one at a time: xp_get_value() returns a buffer it reuses */
                 std::string slot = xp_get_value("apn") ? xp_get_value("apn") : "ims";
@@ -1663,6 +1664,11 @@ void scenario::parseAction(CActions *actions)
                 slot += xp_get_value("pdn_type") ? xp_get_value("pdn_type") : "";
                 slot += ";";
                 slot += xp_get_value("sip_family") ? xp_get_value("sip_family") : "";
+                static const char *ppk_attrs[] = { "ppk_id", "ppk", "ppk_fallback", "ppk_source" };
+                for (size_t i = 0; i < sizeof(ppk_attrs) / sizeof(ppk_attrs[0]); i++) {
+                    slot += ";";
+                    slot += xp_get_value(ppk_attrs[i]) ? xp_get_value(ppk_attrs[i]) : "";
+                }
                 tmpAction->setMessage(slot.c_str(), 3);
             }
             tmpAction->setActionType(CAction::E_AT_SWU_ATTACH);

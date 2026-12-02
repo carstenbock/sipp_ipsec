@@ -274,6 +274,10 @@
 <!ATTLIST swu_attach apn CDATA "ims" >
 <!ATTLIST swu_attach pdn_type CDATA "ipv4" >
 <!ATTLIST swu_attach sip_family CDATA #IMPLIED >
+<!ATTLIST swu_attach ppk_id CDATA #IMPLIED >
+<!ATTLIST swu_attach ppk CDATA #IMPLIED >
+<!ATTLIST swu_attach ppk_fallback (true|false) "false" >
+<!ATTLIST swu_attach ppk_source (static|qkd014) "static" >
 <!ELEMENT swu_detach EMPTY >
 
 <!ELEMENT s8_create_session EMPTY >

@@ -48,7 +48,10 @@
 #include <ifaddrs.h>
 #include <libmnl/libmnl.h>
 
+#include <openssl/bio.h>
 #include <openssl/bn.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -73,6 +76,8 @@ enum {
     IKE_PORT = 500,
     N_NO_ADDITIONAL_SAS = 35, N_INITIAL_CONTACT = 16384, N_NAT_SRC = 16388,
     N_NAT_DST = 16389, N_COOKIE = 16390, N_EAP_ONLY = 16417,
+    N_USE_PPK = 16435, N_PPK_IDENTITY = 16436, N_NO_PPK_AUTH = 16437, /* RFC 8784 */
+    PPK_ID_FIXED = 2,
     N_DEVICE_IDENTITY = 41101,  /* 3GPP TS 24.302 clause 8.2.9.2 */
     N_FIRST_STATUS = 16384,     /* notify types below this are errors */
     IKE_HDR_LEN = 28, IKE_NATT_PORT = 4500
@@ -180,6 +185,184 @@ SwuBytes swu_prf_plus(const SwuBytes &key, const SwuBytes &seed, size_t len)
     }
     out.resize(len);
     return out;
+}
+
+void swu_apply_ppk(const SwuBytes &ppk, SwuBytes &sk_d, SwuBytes &sk_pi, SwuBytes &sk_pr)
+{
+    sk_d = swu_prf_plus(ppk, sk_d, sk_d.size());
+    sk_pi = swu_prf_plus(ppk, sk_pi, sk_pi.size());
+    sk_pr = swu_prf_plus(ppk, sk_pr, sk_pr.size());
+}
+
+bool swu_unhex(const std::string &hex, SwuBytes &out)
+{
+    out.clear();
+    if (hex.size() % 2) {
+        return false;
+    }
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        if (!isxdigit((unsigned char)hex[i]) || !isxdigit((unsigned char)hex[i + 1])) {
+            return false;
+        }
+        out.push_back(strtoul(hex.substr(i, 2).c_str(), nullptr, 16));
+    }
+    return true;
+}
+
+/* --- ETSI GS QKD 014 key delivery (master SAE) --------------------------- */
+
+std::string swu_qkd_url_encode(const std::string &s)
+{
+    std::string out;
+    char buf[4];
+    for (size_t i = 0; i < s.size(); i++) {
+        unsigned char c = s[i];
+        if (isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') {
+            out += c;
+        } else {
+            snprintf(buf, sizeof(buf), "%%%02X", c);
+            out += buf;
+        }
+    }
+    return out;
+}
+
+/* Value of the first "name": "value" member after position from */
+static bool json_string(const std::string &json, const char *name, size_t from, std::string &out)
+{
+    std::string quoted = std::string("\"") + name + "\"";
+    size_t p = json.find(quoted, from);
+    if (p == std::string::npos) {
+        return false;
+    }
+    p = json.find_first_not_of(" \t\r\n", p + quoted.size());
+    if (p == std::string::npos || json[p] != ':') {
+        return false;
+    }
+    p = json.find_first_not_of(" \t\r\n", p + 1);
+    if (p == std::string::npos || json[p] != '"') {
+        return false;
+    }
+    size_t end = json.find('"', p + 1);
+    if (end == std::string::npos) {
+        return false;
+    }
+    /* key IDs and base64 contain no escapes */
+    out = json.substr(p + 1, end - p - 1);
+    return out.find('\\') == std::string::npos;
+}
+
+bool swu_qkd_parse_key_container(const std::string &json, std::string &key_id, SwuBytes &key)
+{
+    std::string b64;
+    size_t keys = json.find("\"keys\"");
+    if (keys == std::string::npos || !json_string(json, "key_ID", keys, key_id) ||
+        !json_string(json, "key", keys, b64) || b64.empty() || b64.size() % 4) {
+        return false;
+    }
+    key.assign(b64.size() / 4 * 3, 0);
+    int n = EVP_DecodeBlock(key.data(), (const unsigned char *)b64.data(), b64.size());
+    if (n < 0) {
+        return false;
+    }
+    size_t pad = b64[b64.size() - 1] != '=' ? 0 : b64[b64.size() - 2] != '=' ? 1 : 2;
+    key.resize(n - pad);
+    return !key_id.empty() && !key.empty();
+}
+
+bool swu_qkd_get_key(const SwuQkdConfig &q, std::string &key_id, SwuBytes &key,
+                     std::string &err)
+{
+    static const char scheme[] = "https://";
+    if (q.kme.compare(0, sizeof(scheme) - 1, scheme) != 0) {
+        err = "the KME URL must start with https:// (ETSI GS QKD 014 clause 5.1)";
+        return false;
+    }
+    std::string hostport = q.kme.substr(sizeof(scheme) - 1);
+    hostport = hostport.substr(0, hostport.find('/'));
+    std::string host = hostport.substr(0, hostport.rfind(':') == std::string::npos ?
+                                          std::string::npos : hostport.rfind(':'));
+    if (hostport.find(':') == std::string::npos) {
+        hostport += ":443";
+    }
+
+    bool ok = false;
+    std::string response;
+    SSL *ssl = nullptr;
+    BIO *bio = nullptr;
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    do {
+        if (!ctx || !SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) ||
+            SSL_CTX_load_verify_locations(ctx, q.ca.c_str(), nullptr) != 1 ||
+            SSL_CTX_use_certificate_chain_file(ctx, q.cert.c_str()) != 1 ||
+            SSL_CTX_use_PrivateKey_file(ctx, q.key.c_str(), SSL_FILETYPE_PEM) != 1) {
+            err = "cannot load the CA, certificate or key for the KME";
+            break;
+        }
+        /* Clause 5.1: the SAE verifies the KME's certificate and identity */
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+        bio = BIO_new_ssl_connect(ctx);
+        if (!bio || BIO_get_ssl(bio, &ssl) != 1 || !ssl) {
+            err = "cannot set up TLS";
+            break;
+        }
+        BIO_set_conn_hostname(bio, hostport.c_str());
+        SSL_set_tlsext_host_name(ssl, host.c_str());
+        SSL_set1_host(ssl, host.c_str());
+        if (BIO_do_connect(bio) != 1 || BIO_do_handshake(bio) != 1) {
+            long v = SSL_get_verify_result(ssl);
+            err = "cannot connect to the KME at " + hostport + ": " +
+                  (v != X509_V_OK ? X509_verify_cert_error_string(v)
+                                  : ERR_reason_error_string(ERR_peek_last_error())
+                                        ? ERR_reason_error_string(ERR_peek_last_error())
+                                        : strerror(errno));
+            break;
+        }
+        struct timeval tv = { 5, 0 };
+        int fd = -1;
+        BIO_get_fd(bio, &fd);
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        /* RFC 8784 section 6 asks for 256 bits */
+        static const char body[] = "{\"number\":1,\"size\":256}";
+        std::string req = "POST /api/v1/keys/" + swu_qkd_url_encode(q.slave_sae) +
+                          "/enc_keys HTTP/1.1\r\nHost: " + hostport +
+                          "\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(sizeof(body) - 1) +
+                          "\r\nConnection: close\r\n\r\n" + body;
+        if (BIO_write(bio, req.data(), req.size()) != (int)req.size()) {
+            err = "cannot send the request to the KME";
+            break;
+        }
+        char buf[2048];
+        int n;
+        while (response.size() < 65536 && (n = BIO_read(bio, buf, sizeof(buf))) > 0) {
+            response.append(buf, n);
+        }
+        size_t hdr_end = response.find("\r\n\r\n");
+        if (response.compare(0, 9, "HTTP/1.1 ") != 0 || hdr_end == std::string::npos) {
+            err = "no HTTP response from the KME";
+            break;
+        }
+        if (response.compare(9, 3, "200") != 0) {
+            err = "the KME answered " + response.substr(9, 3) + ": " +
+                  response.substr(hdr_end + 4, 200);
+            break;
+        }
+        if (!swu_qkd_parse_key_container(response.substr(hdr_end + 4), key_id, key)) {
+            err = "the KME's answer is not a key container";
+            break;
+        }
+        ok = true;
+    } while (false);
+    if (bio) {
+        BIO_free_all(bio);
+    }
+    if (ctx) {
+        SSL_CTX_free(ctx);
+    }
+    return ok;
 }
 
 void swu_aka_prime_ckik(const uint8_t ck[16], const uint8_t ik[16],
@@ -702,6 +885,18 @@ int SwuSession::start()
     socklen_t len = sizeof(local);
     char addr[INET_ADDRSTRLEN];
 
+    if (cfg_.ppk_qkd) {
+        /* ETSI GS QKD 014: we are the master SAE. The ePDG fetches the same
+         * key from its KME with our SAE ID and the key ID, which is why
+         * both go into the PPK_ID. */
+        std::string key_id, err;
+        if (!swu_qkd_get_key(cfg_.qkd, key_id, cfg_.ppk, err)) {
+            fail("no PPK from the KME: %s", err.c_str());
+            return -1;
+        }
+        cfg_.ppk_id = cfg_.qkd.sae + ":" + key_id;
+    }
+
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_DGRAM;
@@ -791,6 +986,11 @@ SwuBytes SwuSession::build_init()
     pls.push_back(p);
     p.body = notify_body(N_NAT_DST, nat_hash(spi_i_, cfg_.epdg, IKE_PORT));
     pls.push_back(p);
+    if (!cfg_.ppk_id.empty()) {
+        /* RFC 8784 section 3: we have a PPK for this ePDG */
+        p.body = notify_body(N_USE_PPK);
+        pls.push_back(p);
+    }
     return build_msg(EXCH_IKE_SA_INIT, FLAG_INITIATOR, 0, pls, false);
 }
 
@@ -1028,6 +1228,9 @@ void SwuSession::handle_init_response(uint8_t first, const uint8_t *msg, size_t 
                 fail("IKE_SA_INIT rejected by the ePDG (notify %u)", type);
                 return;
             }
+            if (type == N_USE_PPK && !cfg_.ppk_id.empty()) {
+                use_ppk_ = true;
+            }
         } else if (pls[i].first == PL_KE && b.size() == 4 + 256 && get16(b.data()) == 14) {
             ke.assign(b.begin() + 4, b.end());
         } else if (pls[i].first == PL_NONCE) {
@@ -1037,6 +1240,12 @@ void SwuSession::handle_init_response(uint8_t first, const uint8_t *msg, size_t 
     SwuBytes shared;
     if (ke.empty() || nonce_r_.size() < 16 || !dh_compute(&ke, dh_priv_, shared)) {
         fail("IKE_SA_INIT response without usable KE/nonce (MODP-2048 expected)");
+        return;
+    }
+
+    if (!cfg_.ppk_id.empty() && !use_ppk_ && !cfg_.ppk_fallback) {
+        /* RFC 8784 section 3: the PPK is mandatory for us */
+        fail("the ePDG does not use PPKs (no USE_PPK in IKE_SA_INIT, RFC 8784)");
         return;
     }
 
@@ -1213,10 +1422,35 @@ void SwuSession::handle_auth_response(const std::vector<Payload> &pls)
         /* AUTH = prf(prf(MSK, "Key Pad for IKEv2"), <InitiatorSignedOctets>) */
         static const char pad[] = "Key Pad for IKEv2";
         SwuBytes key = hmac256(msk_, (const uint8_t *)pad, sizeof(pad) - 1);
+        SwuBytes no_ppk_auth;
+        if (use_ppk_) {
+            /* RFC 8784 section 3: with EAP the PPK is named in this last
+             * request. From here on SK_d, SK_pi and SK_pr contain it. */
+            if (cfg_.ppk_fallback) {
+                no_ppk_auth = hmac256(key, auth_octets(true));
+            }
+            sk_d0_ = sk_d_;
+            sk_pi0_ = sk_pi_;
+            sk_pr0_ = sk_pr_;
+            swu_apply_ppk(cfg_.ppk, sk_d_, sk_pi_, sk_pr_);
+        }
         out[0].type = PL_AUTH;
         put8(out[0].body, 2);   /* shared key message integrity code */
         out[0].body.resize(4, 0);
         put(out[0].body, hmac256(key, auth_octets(true)));
+        if (use_ppk_) {
+            SwuBytes id;
+            put8(id, PPK_ID_FIXED);
+            put(id, (const uint8_t *)cfg_.ppk_id.data(), cfg_.ppk_id.size());
+            Payload n;
+            n.type = PL_NOTIFY;
+            n.body = notify_body(N_PPK_IDENTITY, id);
+            out.push_back(n);
+            if (cfg_.ppk_fallback) {
+                n.body = notify_body(N_NO_PPK_AUTH, no_ppk_auth);
+                out.push_back(n);
+            }
+        }
         state_ = SWU_AUTH_FINAL;
     } else {
         out[0].type = PL_EAP;
@@ -1402,6 +1636,28 @@ void SwuSession::finish_auth(const std::vector<Payload> &pls)
     bool authenticated = false;
     char addr[INET_ADDRSTRLEN];
 
+    if (use_ppk_) {
+        /* RFC 8784 section 3: the ePDG confirms the PPK with an empty
+         * N(PPK_IDENTITY). Without it the SA has no PPK, which is only
+         * acceptable when we offered the fallback. */
+        bool confirmed = false;
+        for (size_t i = 0; i < pls.size(); i++) {
+            const SwuBytes &b = pls[i].body;
+            confirmed = confirmed || (pls[i].type == PL_NOTIFY && b.size() >= 4 &&
+                                      get16(b.data() + 2) == N_PPK_IDENTITY);
+        }
+        if (!confirmed && !cfg_.ppk_fallback) {
+            fail("the ePDG did not confirm the PPK (no PPK_IDENTITY in IKE_AUTH, RFC 8784)");
+            return;
+        }
+        if (!confirmed) {
+            sk_d_ = sk_d0_;
+            sk_pi_ = sk_pi0_;
+            sk_pr_ = sk_pr0_;
+            use_ppk_ = false;
+        }
+    }
+
     for (size_t i = 0; i < pls.size(); i++) {
         const SwuBytes &b = pls[i].body;
         if (pls[i].type == PL_AUTH && b.size() == 4 + 32 && b[0] == 2 && !idr_body_.empty()) {
@@ -1466,6 +1722,11 @@ void SwuSession::finish_auth(const std::vector<Payload> &pls)
         return;
     }
     state_ = SWU_ESTABLISHED;
+    if (!cfg_.ppk_id.empty()) {
+        LOG_MSG("SWu %s: %s\n", cfg_.identity.c_str(),
+                use_ppk_ ? ("PPK " + cfg_.ppk_id + " in use (RFC 8784)").c_str()
+                         : "no PPK in use: the ePDG did not take it (fallback)");
+    }
     LOG_MSG("SWu %s: tunnel up (asked for %s), inner IP %s%s%s, P-CSCF %s%s%s, SIP from %s\n", cfg_.identity.c_str(),
             cfg_.pdn_type == 2 ? "IPv6" : cfg_.pdn_type == 3 ? "IPv4v6" : "IPv4",
             inner_ip_.c_str(), !inner_ip_.empty() && !inner_ip6_.empty() ? " and " : "",
@@ -1815,6 +2076,59 @@ TEST(Swu, PrfPlusChainsBlocks) {
     ASSERT_EQ(40u, out.size());
     EXPECT_EQ(t1, SwuBytes(out.begin(), out.begin() + 32));
     EXPECT_EQ(SwuBytes(t2.begin(), t2.begin() + 8), SwuBytes(out.begin() + 32, out.end()));
+}
+
+/* RFC 8784 has no test vectors. Expected values computed outside SIPp
+ * (Python hmac, prf+ per RFC 7296 section 2.13); the ePDG's EUnit tests
+ * use the same ones. Both ends must get these three keys from the same
+ * PPK, or AUTH fails (SK_pi, SK_pr) or ESP does not decrypt (SK_d). */
+TEST(Swu, ApplyPpkMatchesIndependentValues) {
+    SwuBytes ppk;
+    for (int i = 0x40; i < 0x60; i++) {
+        ppk.push_back(i);
+    }
+    SwuBytes sk_d(32, 1), sk_pi(32, 2), sk_pr(32, 3);
+    swu_apply_ppk(ppk, sk_d, sk_pi, sk_pr);
+    EXPECT_EQ(unhex("4539995e124c61583b8962f404ae6e56430e90fb78ce720e016b2af73be13afd"), sk_d);
+    EXPECT_EQ(unhex("713494150ee9f17b324ee01e50c448d255660c516c9886cca58ca5b26448de1b"), sk_pi);
+    EXPECT_EQ(unhex("ce5d24482d6c5e06c64dc66c722e4e222b10194071fd57128d2e008e301f1d3d"), sk_pr);
+}
+
+/* The key container of ETSI GS QKD 014 clause 6.3, as in its example */
+TEST(Swu, QkdKeyContainerGivesKeyAndId) {
+    std::string id;
+    SwuBytes key;
+    ASSERT_TRUE(swu_qkd_parse_key_container(
+        "{ \"keys\": [ { \"key_ID\": \"bc490419-7d60-487f-adc1-4ddcc177c139\",\n"
+        "   \"key\": \"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=\" } ] }", id, key));
+    EXPECT_EQ("bc490419-7d60-487f-adc1-4ddcc177c139", id);
+    ASSERT_EQ(32u, key.size());     /* padding is not part of the key */
+    EXPECT_EQ(0x40, key[0]);
+    EXPECT_EQ(0x5f, key[31]);
+}
+
+/* An error body or a truncated answer must not yield a key */
+TEST(Swu, QkdKeyContainerRejectsOtherAnswers) {
+    std::string id;
+    SwuBytes key;
+    EXPECT_FALSE(swu_qkd_parse_key_container("{\"message\": \"key data access error\"}", id, key));
+    EXPECT_FALSE(swu_qkd_parse_key_container("{\"keys\": [{\"key_ID\": \"x\"}]}", id, key));
+    EXPECT_FALSE(swu_qkd_parse_key_container("{\"keys\": [{\"key_ID\": \"x\", \"key\": \"QUJD", id, key));
+    EXPECT_FALSE(swu_qkd_parse_key_container("{\"keys\": [{\"key_ID\": \"x\", \"key\": \"QUJ\"}]}", id, key));
+}
+
+/* The SAE ID is a URL path segment (clause 5.3: "URL-encoded SAE ID") */
+TEST(Swu, QkdSaeIdIsUrlEncoded) {
+    EXPECT_EQ("epdg-1.example_a", swu_qkd_url_encode("epdg-1.example_a"));
+    EXPECT_EQ("sae%2F1%20x", swu_qkd_url_encode("sae/1 x"));
+}
+
+TEST(Swu, UnhexRejectsBadInput) {
+    SwuBytes out;
+    EXPECT_TRUE(swu_unhex("00ff10", out));
+    EXPECT_EQ(unhex("00ff10"), out);
+    EXPECT_FALSE(swu_unhex("0", out));
+    EXPECT_FALSE(swu_unhex("zz", out));
 }
 #endif /* GTEST */
 

@@ -346,6 +346,13 @@ MAYBE_EXTERN bool               ipsec_enabled           DEFVAL(false);
 MAYBE_EXTERN const char       * swu_epdg                DEFVAL(nullptr);
 MAYBE_EXTERN const char       * swu_imei                DEFVAL(nullptr);
 MAYBE_EXTERN int               swu_keepalive           DEFVAL(20);  /* NAT keepalive interval, seconds */
+/* ETSI GS QKD 014 key delivery for <swu_attach ppk_source="qkd014"> */
+MAYBE_EXTERN const char       * swu_qkd_kme             DEFVAL(nullptr);
+MAYBE_EXTERN const char       * swu_qkd_sae             DEFVAL(nullptr);
+MAYBE_EXTERN const char       * swu_qkd_epdg_sae        DEFVAL(nullptr);
+MAYBE_EXTERN const char       * swu_qkd_cert            DEFVAL(nullptr);
+MAYBE_EXTERN const char       * swu_qkd_key             DEFVAL(nullptr);
+MAYBE_EXTERN const char       * swu_qkd_ca              DEFVAL(nullptr);
 /* S8 home-routed roaming: SIPp as visited SGW toward the home PGW (gtpc.hpp) */
 MAYBE_EXTERN const char       * s8_pgw                  DEFVAL(nullptr);
 MAYBE_EXTERN const char       * s8_local_ip             DEFVAL(nullptr);

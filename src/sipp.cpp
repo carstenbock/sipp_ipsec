@@ -685,6 +685,18 @@ struct sipp_option options_table[] = {
     {"swu_keepalive", "Seconds between the NAT keepalives of an SWu tunnel (RFC 3948 section 2.3), 0 = none. Default: 20.\n"
      "They keep NAT and firewall state for UDP 4500 alive, so the ePDG's dead peer detection still reaches an idle UE.",
      SIPP_OPTION_INT, &swu_keepalive, 1},
+    {"swu_qkd_kme", "Set the QKD key management entity that <swu_attach ppk_source=\"qkd014\"> gets its\n"
+     "post-quantum preshared key from (ETSI GS QKD 014 \"Get key\", RFC 8784): https://host[:port].\n"
+     "Needs -swu_qkd_sae, -swu_qkd_epdg_sae, -swu_qkd_cert, -swu_qkd_key and -swu_qkd_ca.",
+     SIPP_OPTION_STRING, &swu_qkd_kme, 1},
+    {"swu_qkd_sae", "Set SIPp's own SAE ID at the KME (the one its client certificate carries). It is sent\n"
+     "to the ePDG in the PPK_ID as \"<SAE ID>:<key ID>\".", SIPP_OPTION_STRING, &swu_qkd_sae, 1},
+    {"swu_qkd_epdg_sae", "Set the SAE ID of the ePDG, for which the keys are requested.",
+     SIPP_OPTION_STRING, &swu_qkd_epdg_sae, 1},
+    {"swu_qkd_cert", "Set the client certificate (PEM) for the KME.", SIPP_OPTION_STRING, &swu_qkd_cert, 1},
+    {"swu_qkd_key", "Set the private key (PEM) of -swu_qkd_cert.", SIPP_OPTION_STRING, &swu_qkd_key, 1},
+    {"swu_qkd_ca", "Set the CA certificate (PEM) that signed the KME's certificate.",
+     SIPP_OPTION_STRING, &swu_qkd_ca, 1},
 #endif
 #ifdef USE_S8
     {"s8_pgw", "Set the PGW that the <s8_create_session> action opens its PDN connection at\n"

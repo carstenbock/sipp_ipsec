@@ -43,6 +43,26 @@ Two scenario actions and one option:
     default ``ipv4``) says which inner addresses to ask for, and
     ``sip_family`` (``ipv4`` or ``ipv6``) which of two SIP uses.
 
+    Post-quantum preshared key (RFC 8784), optional: ``ppk_id`` and
+    ``ppk`` (hex, 32 bytes or more) give a static key and the identifier
+    sent as ``PPK_ID_FIXED``. ``ppk_source="qkd014"`` fetches the key
+    from a QKD key management entity instead, see below.
+    ``ppk_fallback="true"`` makes the key optional: the UE also sends
+    ``NO_PPK_AUTH`` and accepts a tunnel without the key. Without it the
+    attach fails when the ePDG does not answer ``USE_PPK`` in
+    IKE_SA_INIT or does not confirm the key with ``PPK_IDENTITY``.
+
+``-swu_qkd_kme <https://host[:port]>``, ``-swu_qkd_sae <id>``, ``-swu_qkd_epdg_sae <id>``, ``-swu_qkd_cert <pem>``, ``-swu_qkd_key <pem>``, ``-swu_qkd_ca <pem>``
+    For ``ppk_source="qkd014"``: the KME, SIPp's own SAE ID and the
+    ePDG's, and the files for the mutual TLS to the KME. Before each
+    attach SIPp asks the KME for one 256-bit key for the ePDG's SAE
+    (ETSI GS QKD 014 V1.1.1, "Get key", ``POST
+    /api/v1/keys/<ePDG SAE ID>/enc_keys``) and sends ``<own SAE
+    ID>:<key ID>`` as PPK_ID, from which the ePDG fetches the same key
+    at its KME. That format is a convention between SIPp and the ePDG;
+    the specifications leave it open. The request blocks SIPp until the
+    KME answers (5 s per read), so this is for functional tests.
+
 ``<swu_detach/>``
     Sends the IKE Delete and waits for the answer. A call that ends
     without it deletes its tunnel as well, without waiting.
@@ -162,6 +182,9 @@ Limitations
 * SIP over UDP only. The IMS IPSec SAs cover TCP too, so a P-CSCF that
   tries TCP toward the UE's protected server port is refused by the
   kernel and can fall back to UDP; SIPp does not accept such a connection.
+* A PPK (RFC 8784) is applied to the one proposal SIPp offers (AES-CBC-256,
+  HMAC-SHA2-256). Only ``PPK_ID_FIXED``. The KME's answer is read with a
+  minimal JSON reader that expects the key container of ETSI GS QKD 014.
 * No rekeying: a ``CREATE_CHILD_SA`` from the ePDG is refused, so a
   call cannot outlive the SA lifetime. No MOBIKE.
 * The ``rtp_stream`` actions (SIPp's built-in RTP streaming) are not
