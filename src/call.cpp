@@ -1274,6 +1274,7 @@ void call::init(scenario *call_scenario, SIPpSocket *socket, struct sockaddr_sto
     swu = nullptr;
     swu_wait = false;
     swu_detaching = false;
+    swu_rekeying = false;
     swu_wake = 0;
 #endif
 #ifdef USE_S8
@@ -5911,6 +5912,20 @@ call::T_ActionResult call::executeAction(const char* msg, message* curmsg)
                 swu_detaching = true;
                 swu_wait = true;
             }
+        } else if (currentAction->getActionType() == CAction::E_AT_SWU_REKEY) {
+            std::string what = createSendingMessage(currentAction->getMessage(0));
+            if (!swu || swu->state() != SWU_ESTABLISHED) {
+                ERROR("<swu_rekey> needs the tunnel of an earlier <swu_attach>");
+            }
+            if (what == "ike;false" || what == "ike;true") {
+                swu->rekey_ike();   /* always with a key exchange */
+            } else if (what == "child;false" || what == "child;true") {
+                swu->rekey_child(what == "child;true");
+            } else {
+                ERROR("<swu_rekey>: sa is \"child\" or \"ike\", pfs \"true\" or \"false\"");
+            }
+            swu_rekeying = true;
+            swu_wait = true;
 #endif
 #ifdef USE_S8
         } else if (currentAction->getActionType() == CAction::E_AT_S8_CREATE_SESSION) {
@@ -8148,8 +8163,13 @@ bool call::swu_settle()
         return true;
     }
     if (swu->state() != SWU_ESTABLISHED) {
-        WARNING("SWu attach failed for call %s: %s", id, swu->error());
+        WARNING("SWu %s failed for call %s: %s", swu_rekeying ? "rekey" : "attach", id, swu->error());
         return false;
+    }
+    if (swu_rekeying) {
+        /* addresses and P-CSCF are those of the attach */
+        swu_rekeying = false;
+        return true;
     }
     if (*swu->pcscf() &&
         gai_getsockaddr(&call_peer, swu->pcscf(), (unsigned short)remote_port,

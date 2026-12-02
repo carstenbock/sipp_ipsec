@@ -70,6 +70,20 @@ SwuBytes swu_prf_plus(const SwuBytes &key, const SwuBytes &seed, size_t len);
  * SK_pr; each keeps its length. */
 void swu_apply_ppk(const SwuBytes &ppk, SwuBytes &sk_d, SwuBytes &sk_pi, SwuBytes &sk_pr);
 
+/* Keys of an IKE SA that replaces another one (RFC 7296 section 2.18):
+ * SKEYSEED = prf(SK_d (old), g^ir (new) | Ni | Nr), then
+ * prf+(SKEYSEED, Ni | Nr | SPIi | SPIr), 7 keys of 32 octets:
+ * SK_d, SK_ai, SK_ar, SK_ei, SK_er, SK_pi, SK_pr */
+SwuBytes swu_rekeyed_ike_keymat(const SwuBytes &old_sk_d, const SwuBytes &shared,
+                                const SwuBytes &nonce_i, const SwuBytes &nonce_r,
+                                const uint8_t spi_i[8], const uint8_t spi_r[8]);
+
+/* KEYMAT of a Child SA (RFC 7296 section 2.17): prf+(SK_d, [g^ir (new)] |
+ * Ni | Nr), 4 keys of 32 octets: initiator's encryption and integrity key,
+ * then the responder's. shared is empty without a key exchange. */
+SwuBytes swu_child_keymat(const SwuBytes &sk_d, const SwuBytes &shared,
+                          const SwuBytes &nonce_i, const SwuBytes &nonce_r);
+
 /* Hex digits to bytes; false on an odd length or a non-hex character */
 bool swu_unhex(const std::string &hex, SwuBytes &out);
 
@@ -97,6 +111,7 @@ enum SwuState {
     SWU_AUTH_EAP,       /* IKE_AUTH, EAP rounds */
     SWU_AUTH_FINAL,     /* IKE_AUTH with AUTH sent, waiting for CFG_REPLY */
     SWU_ESTABLISHED,
+    SWU_REKEYING,       /* our CREATE_CHILD_SA or the Delete after it is unanswered */
     SWU_DELETING,       /* our Delete sent, waiting for the response */
     SWU_CLOSED,
     SWU_FAILED
@@ -132,11 +147,18 @@ public:
     int start();
     /* Send Delete for the IKE SA; the session is CLOSED once answered. */
     void detach();
+    /* Rekey the Child SA (RFC 7296 section 1.3.3), with a new key exchange
+     * if pfs, or the IKE SA (section 1.3.2). REKEYING until the ePDG has
+     * answered the CREATE_CHILD_SA and the Delete for what was replaced;
+     * then ESTABLISHED again, or FAILED. */
+    void rekey_child(bool pfs);
+    void rekey_ike();
 
     SwuState state() const { return state_; }
     bool busy() const {
         return state_ == SWU_INIT_SENT || state_ == SWU_AUTH_EAP ||
-               state_ == SWU_AUTH_FINAL || state_ == SWU_DELETING;
+               state_ == SWU_AUTH_FINAL || state_ == SWU_REKEYING ||
+               state_ == SWU_DELETING;
     }
     const char *error() const { return error_.c_str(); }
 
@@ -173,6 +195,9 @@ private:
     bool handle_eap(const SwuBytes &eap, SwuBytes &reply, bool &success);
     bool handle_aka_challenge(const SwuBytes &eap, SwuBytes &reply);
     void finish_auth(const std::vector<Payload> &pls);
+    void handle_rekey_response(const std::vector<Payload> &pls);
+    bool rekey_material(bool with_ke, std::vector<Payload> &pls);
+    void rekey_done();
 
     SwuBytes build_init();
     void send_auth_first();
@@ -186,6 +211,7 @@ private:
     void derive_ike_keys(const SwuBytes &shared);
     SwuBytes auth_octets(bool initiator);
     int install_kernel();
+    int install_child_sas();
     void remove_kernel();
     void fail(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
     void set_pending(bool pending);
@@ -204,6 +230,15 @@ private:
     SwuBytes idi_body_, idr_body_;
     SwuBytes msk_;
     uint32_t child_spi_i_, child_spi_r_;    /* ESP SPIs: ours (inbound), ePDG's (outbound) */
+
+    /* Rekeying: what the CREATE_CHILD_SA in flight replaces, and the new
+     * values until the Delete for the old SA is answered */
+    enum { REKEY_NONE, REKEY_CHILD, REKEY_CHILD_DELETE, REKEY_IKE, REKEY_IKE_DELETE } rekey_;
+    bool rekey_pfs_;
+    SwuBytes rekey_nonce_, rekey_dh_priv_, rekey_keymat_;
+    uint8_t rekey_spi_i_[8], rekey_spi_r_[8];   /* new IKE SPIs */
+    uint32_t rekey_child_spi_i_;                /* new inbound ESP SPI */
+    uint32_t old_child_spi_i_, old_child_spi_r_;
 
     uint32_t next_msgid_;       /* of our next request */
     SwuBytes pending_;          /* our unanswered request, for retransmission */

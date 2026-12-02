@@ -63,6 +63,22 @@ Two scenario actions and one option:
     the specifications leave it open. The request blocks SIPp until the
     KME answers (5 s per read), so this is for functional tests.
 
+``<swu_rekey sa="child|ike" pfs="true|false"/>``
+    Rekeys the tunnel's Child SA (the default) or its IKE SA with a
+    ``CREATE_CHILD_SA`` exchange (RFC 7296 sections 1.3.2, 1.3.3 and
+    2.8), then deletes what was replaced, and waits for both answers.
+    ``pfs="true"`` gives the new Child SA its own MODP-2048 key
+    exchange; an IKE SA rekey always has one. The new Child SA takes
+    over in the kernel without a gap: both SA pairs exist until the
+    old one is deleted. After an IKE SA rekey the Message IDs start
+    at 0 again; a PPK stays in effect, since the new keys come from
+    the old ``SK_d``. The call fails when the ePDG rejects the rekey
+    or does not answer the ``CREATE_CHILD_SA``. An unanswered Delete
+    for the replaced SA does not fail it. SIPp rekeys only when the
+    scenario says so (there are no lifetimes), and it answers a
+    ``CREATE_CHILD_SA`` request of the ePDG with
+    ``NO_ADDITIONAL_SAS``.
+
 ``<swu_detach/>``
     Sends the IKE Delete and waits for the answer. A call that ends
     without it deletes its tunnel as well, without waiting.

@@ -68,13 +68,14 @@
 
 /* IKEv2 constants (RFC 7296 §3) */
 enum {
-    EXCH_IKE_SA_INIT = 34, EXCH_IKE_AUTH = 35, EXCH_INFORMATIONAL = 37,
+    EXCH_IKE_SA_INIT = 34, EXCH_IKE_AUTH = 35, EXCH_CREATE_CHILD_SA = 36,
+    EXCH_INFORMATIONAL = 37,
     PL_SA = 33, PL_KE = 34, PL_IDI = 35, PL_IDR = 36, PL_AUTH = 39,
     PL_NONCE = 40, PL_NOTIFY = 41, PL_DELETE = 42, PL_TSI = 44, PL_TSR = 45,
     PL_SK = 46, PL_CP = 47, PL_EAP = 48,
     FLAG_INITIATOR = 0x08, FLAG_RESPONSE = 0x20,
     IKE_PORT = 500,
-    N_NO_ADDITIONAL_SAS = 35, N_INITIAL_CONTACT = 16384, N_NAT_SRC = 16388,
+    N_NO_ADDITIONAL_SAS = 35, N_INITIAL_CONTACT = 16384, N_REKEY_SA = 16393, N_NAT_SRC = 16388,
     N_NAT_DST = 16389, N_COOKIE = 16390, N_EAP_ONLY = 16417,
     N_USE_PPK = 16435, N_PPK_IDENTITY = 16436, N_NO_PPK_AUTH = 16437, /* RFC 8784 */
     PPK_ID_FIXED = 2,
@@ -185,6 +186,30 @@ SwuBytes swu_prf_plus(const SwuBytes &key, const SwuBytes &seed, size_t len)
     }
     out.resize(len);
     return out;
+}
+
+SwuBytes swu_rekeyed_ike_keymat(const SwuBytes &old_sk_d, const SwuBytes &shared,
+                                const SwuBytes &nonce_i, const SwuBytes &nonce_r,
+                                const uint8_t spi_i[8], const uint8_t spi_r[8])
+{
+    SwuBytes in(shared);
+    put(in, nonce_i);
+    put(in, nonce_r);
+    SwuBytes skeyseed = hmac256(old_sk_d, in);
+    SwuBytes seed(nonce_i);
+    put(seed, nonce_r);
+    put(seed, spi_i, 8);
+    put(seed, spi_r, 8);
+    return swu_prf_plus(skeyseed, seed, 7 * 32);
+}
+
+SwuBytes swu_child_keymat(const SwuBytes &sk_d, const SwuBytes &shared,
+                          const SwuBytes &nonce_i, const SwuBytes &nonce_r)
+{
+    SwuBytes seed(shared);
+    put(seed, nonce_i);
+    put(seed, nonce_r);
+    return swu_prf_plus(sk_d, seed, 4 * 32);
 }
 
 void swu_apply_ppk(const SwuBytes &ppk, SwuBytes &sk_d, SwuBytes &sk_pi, SwuBytes &sk_pr)
@@ -741,13 +766,20 @@ static void put_transform(SwuBytes &b, bool last, uint8_t type, uint16_t id, int
     }
 }
 
-/* One proposal: AES-CBC-256 + HMAC-SHA2-256-128, for IKE or ESP */
-static SwuBytes sa_body(bool esp, uint32_t esp_spi)
+/* One proposal: AES-CBC-256 + HMAC-SHA2-256-128, for IKE or ESP.
+ * esp_dh: the Child SA gets its own MODP-2048 exchange (a rekey with PFS).
+ * ike_spi: our SPI of the new IKE SA (a rekey; none in IKE_SA_INIT). */
+static SwuBytes sa_body(bool esp, uint32_t esp_spi, bool esp_dh = false,
+                        const uint8_t *ike_spi = nullptr)
 {
     SwuBytes t;
+    size_t spi_size = esp ? 4 : ike_spi ? 8 : 0;
     put_transform(t, false, 1, 12, 256);    /* ENCR_AES_CBC */
     if (esp) {
         put_transform(t, false, 3, 12, 0);  /* AUTH_HMAC_SHA2_256_128 */
+        if (esp_dh) {
+            put_transform(t, false, 4, 14, 0);
+        }
         put_transform(t, true, 5, 0, 0);    /* no ESN */
     } else {
         put_transform(t, false, 2, 5, 0);   /* PRF_HMAC_SHA2_256 */
@@ -757,15 +789,44 @@ static SwuBytes sa_body(bool esp, uint32_t esp_spi)
     SwuBytes b;
     put8(b, 0);
     put8(b, 0);
-    put16(b, 8 + (esp ? 4 : 0) + t.size());
+    put16(b, 8 + spi_size + t.size());
     put8(b, 1);                 /* proposal number */
     put8(b, esp ? 3 : 1);       /* protocol: ESP / IKE */
-    put8(b, esp ? 4 : 0);       /* SPI size */
-    put8(b, esp ? 3 : 4);       /* number of transforms */
+    put8(b, spi_size);
+    put8(b, esp && !esp_dh ? 3 : 4);    /* number of transforms */
     if (esp) {
         put32(b, esp_spi);
+    } else if (ike_spi) {
+        put(b, ike_spi, 8);
     }
     put(b, t);
+    return b;
+}
+
+/* Traffic selectors: any address of the families wanted */
+static SwuBytes ts_body(bool want4, bool want6)
+{
+    SwuBytes b;
+    put8(b, (want4 ? 1 : 0) + (want6 ? 1 : 0));
+    b.resize(4, 0);
+    if (want4) {
+        put8(b, 7);         /* TS_IPV4_ADDR_RANGE */
+        put8(b, 0);
+        put16(b, 16);
+        put16(b, 0);
+        put16(b, 65535);
+        put32(b, 0);
+        put32(b, 0xffffffff);
+    }
+    if (want6) {
+        put8(b, 8);         /* TS_IPV6_ADDR_RANGE */
+        put8(b, 0);
+        put16(b, 40);
+        put16(b, 0);
+        put16(b, 65535);
+        b.insert(b.end(), 16, 0x00);
+        b.insert(b.end(), 16, 0xff);
+    }
     return b;
 }
 
@@ -830,6 +891,9 @@ SwuSession::SwuSession(const SwuConfig &cfg) :
     sa_out_(false), sa_in_(false), pol_out_(false), pol_in_(false), addr_(false),
     pol6_out_(false), pol6_in_(false), addr6_(false), rule4_(false)
 {
+    rekey_ = REKEY_NONE;
+    rekey_pfs_ = false;
+    rekey_child_spi_i_ = old_child_spi_i_ = old_child_spi_r_ = 0;
     memset(spi_i_, 0, sizeof(spi_i_));
     memset(spi_r_, 0, sizeof(spi_r_));
     all_sessions.insert(this);
@@ -1096,6 +1160,12 @@ void SwuSession::on_timer()
             set_pending(false);
             remove_kernel();
             state_ = SWU_CLOSED;
+        } else if (rekey_ == REKEY_CHILD_DELETE || rekey_ == REKEY_IKE_DELETE) {
+            /* The rekey itself is done; the ePDG drops what it replaced
+             * on its own after a while. The Message ID is used up. */
+            set_pending(false);
+            next_msgid_++;
+            rekey_done();
         } else {
             fail("no response from ePDG %s", cfg_.epdg.c_str());
         }
@@ -1196,6 +1266,8 @@ void SwuSession::on_response(uint8_t exchange, uint8_t first, const uint8_t *msg
     if (state_ == SWU_DELETING) {
         remove_kernel();
         state_ = SWU_CLOSED;
+    } else if (state_ == SWU_REKEYING) {
+        handle_rekey_response(pls);
     } else if (exchange == EXCH_IKE_AUTH &&
                (state_ == SWU_AUTH_EAP || state_ == SWU_AUTH_FINAL)) {
         handle_auth_response(pls);
@@ -1340,27 +1412,7 @@ void SwuSession::send_auth_first()
 
     /* TSi / TSr: any address of each family wanted (RFC 7296 §3.13.1); the
      * ePDG narrows TSi to the inner addresses */
-    p.body.clear();
-    put8(p.body, (want4 ? 1 : 0) + (want6 ? 1 : 0));
-    p.body.resize(4, 0);
-    if (want4) {
-        put8(p.body, 7);        /* TS_IPV4_ADDR_RANGE */
-        put8(p.body, 0);
-        put16(p.body, 16);
-        put16(p.body, 0);
-        put16(p.body, 65535);
-        put32(p.body, 0);
-        put32(p.body, 0xffffffff);
-    }
-    if (want6) {
-        put8(p.body, 8);        /* TS_IPV6_ADDR_RANGE */
-        put8(p.body, 0);
-        put16(p.body, 40);
-        put16(p.body, 0);
-        put16(p.body, 65535);
-        p.body.insert(p.body.end(), 16, 0x00);
-        p.body.insert(p.body.end(), 16, 0xff);
-    }
+    p.body = ts_body(want4, want6);
     p.type = PL_TSI;
     pls.push_back(p);
     p.type = PL_TSR;
@@ -1734,13 +1786,31 @@ void SwuSession::finish_auth(const std::vector<Payload> &pls)
             !pcscf_.empty() && !pcscf6_.empty() ? " and " : "", pcscf6_.c_str(), sip_ip_.c_str());
 }
 
+/* The pair of tunnel SAs for child_spi_i_ / child_spi_r_ with the keys in
+ * rekey_keymat_ (RFC 7296 §2.17: initiator-to-responder keys come first) */
+int SwuSession::install_child_sas()
+{
+    const uint8_t *ei = rekey_keymat_.data(), *ai = ei + 32, *er = ai + 32, *ar = er + 32;
+    const char *local = outer_local_.c_str(), *epdg = cfg_.epdg.c_str();
+
+    if (rekey_keymat_.size() != 4 * 32) {
+        return -1;
+    }
+    if (xfrm_add_tunnel_sa(local, epdg, child_spi_r_, reqid_, outer_port_, IKE_NATT_PORT,
+                           ei, 256, ai, 256, if_id_) < 0) {
+        return -1;
+    }
+    sa_out_ = true;
+    if (xfrm_add_tunnel_sa(epdg, local, child_spi_i_, reqid_, IKE_NATT_PORT, outer_port_,
+                           er, 256, ar, 256, if_id_) < 0) {
+        return -1;
+    }
+    sa_in_ = true;
+    return 0;
+}
+
 int SwuSession::install_kernel()
 {
-    /* RFC 7296 §2.17: initiator-to-responder keys come first */
-    SwuBytes nonces(nonce_i_);
-    put(nonces, nonce_r_);
-    SwuBytes km = swu_prf_plus(sk_d_, nonces, 4 * 32);
-    const uint8_t *ei = km.data(), *ai = ei + 32, *er = ai + 32, *ar = er + 32;
     const char *local = outer_local_.c_str(), *epdg = cfg_.epdg.c_str();
 
     if (xfrm_init() < 0) {
@@ -1757,16 +1827,12 @@ int SwuSession::install_kernel()
     if_id_ = inner_ip6_.empty() ? 0 : xfrmi_if_id();
     XfrmTunnel tun = { local, epdg, reqid_, if_id_ };
 
-    if (xfrm_add_tunnel_sa(local, epdg, child_spi_r_, reqid_, outer_port_, IKE_NATT_PORT,
-                           ei, 256, ai, 256, if_id_) < 0) {
+    rekey_keymat_ = swu_child_keymat(sk_d_, SwuBytes(), nonce_i_, nonce_r_);
+    int rc = install_child_sas();
+    rekey_keymat_.clear();
+    if (rc < 0) {
         return -1;
     }
-    sa_out_ = true;
-    if (xfrm_add_tunnel_sa(epdg, local, child_spi_i_, reqid_, IKE_NATT_PORT, outer_port_,
-                           er, 256, ar, 256, if_id_) < 0) {
-        return -1;
-    }
-    sa_in_ = true;
     /* One pair of policies and one local address per inner address; both
      * families share the SA pair (IPv6 in an IPv4 tunnel, RFC 7296 §2.9) */
     if (!inner_ip_.empty()) {
@@ -1851,6 +1917,12 @@ void SwuSession::remove_kernel()
     if (sa_in_) {
         xfrm_del_sa(epdg, local, child_spi_i_, 0);
     }
+    if (old_child_spi_r_) {
+        /* a rekey whose Delete was never answered */
+        xfrm_del_sa(local, epdg, old_child_spi_r_, 0);
+        xfrm_del_sa(epdg, local, old_child_spi_i_, 0);
+        old_child_spi_i_ = old_child_spi_r_ = 0;
+    }
     addr_ = pol_out_ = pol_in_ = sa_out_ = sa_in_ = false;
     addr6_ = pol6_out_ = pol6_in_ = rule4_ = false;
 }
@@ -1867,6 +1939,199 @@ void SwuSession::detach()
     put16(pls[0].body, 0);
     state_ = SWU_DELETING;
     send_request(EXCH_INFORMATIONAL, pls, true);
+}
+
+/* --- rekeying (RFC 7296 §1.3.2, §1.3.3, §2.8) ---------------------------- */
+
+/* A new nonce and, with_ke, a new MODP-2048 key pair; appends Ni and KEi */
+bool SwuSession::rekey_material(bool with_ke, std::vector<Payload> &pls)
+{
+    Payload p;
+    SwuBytes pub;
+
+    rekey_nonce_.resize(32);
+    rekey_dh_priv_.clear();
+    if (RAND_bytes(rekey_nonce_.data(), rekey_nonce_.size()) != 1 ||
+        (with_ke && !dh_compute(nullptr, rekey_dh_priv_, pub))) {
+        fail("cannot generate key material for the rekey");
+        return false;
+    }
+    p.type = PL_NONCE;
+    p.body = rekey_nonce_;
+    pls.push_back(p);
+    if (with_ke) {
+        p.type = PL_KE;
+        p.body.clear();
+        put16(p.body, 14);
+        put16(p.body, 0);
+        put(p.body, pub);
+        pls.push_back(p);
+    }
+    return true;
+}
+
+void SwuSession::rekey_child(bool pfs)
+{
+    if (state_ != SWU_ESTABLISHED) {
+        return;
+    }
+    std::vector<Payload> pls;
+    Payload p;
+
+    /* N(REKEY_SA): the SA is named by the SPI we receive on */
+    p.type = PL_NOTIFY;
+    put8(p.body, 3);
+    put8(p.body, 4);
+    put16(p.body, N_REKEY_SA);
+    put32(p.body, child_spi_i_);
+    pls.push_back(p);
+
+    do {
+        RAND_bytes((uint8_t *)&rekey_child_spi_i_, sizeof(rekey_child_spi_i_));
+    } while (rekey_child_spi_i_ < 256 || rekey_child_spi_i_ == child_spi_i_);
+    p.type = PL_SA;
+    p.body = sa_body(true, rekey_child_spi_i_, pfs);
+    pls.push_back(p);
+    if (!rekey_material(pfs, pls)) {
+        return;
+    }
+    bool want4 = cfg_.pdn_type != 2, want6 = cfg_.pdn_type == 2 || cfg_.pdn_type == 3;
+    p.body = ts_body(want4, want6);
+    p.type = PL_TSI;
+    pls.push_back(p);
+    p.type = PL_TSR;
+    pls.push_back(p);
+
+    rekey_ = REKEY_CHILD;
+    rekey_pfs_ = pfs;
+    state_ = SWU_REKEYING;
+    send_request(EXCH_CREATE_CHILD_SA, pls, true);
+}
+
+void SwuSession::rekey_ike()
+{
+    if (state_ != SWU_ESTABLISHED) {
+        return;
+    }
+    std::vector<Payload> pls;
+    Payload p;
+
+    if (RAND_bytes(rekey_spi_i_, sizeof(rekey_spi_i_)) != 1) {
+        fail("cannot generate key material for the rekey");
+        return;
+    }
+    p.type = PL_SA;
+    p.body = sa_body(false, 0, false, rekey_spi_i_);
+    pls.push_back(p);
+    if (!rekey_material(true, pls)) {
+        return;
+    }
+    rekey_ = REKEY_IKE;
+    state_ = SWU_REKEYING;
+    send_request(EXCH_CREATE_CHILD_SA, pls, true);
+}
+
+void SwuSession::handle_rekey_response(const std::vector<Payload> &pls)
+{
+    if (rekey_ == REKEY_CHILD_DELETE || rekey_ == REKEY_IKE_DELETE) {
+        rekey_done();
+        return;
+    }
+
+    SwuBytes ke, nonce_r, sa;
+    for (size_t i = 0; i < pls.size(); i++) {
+        const SwuBytes &b = pls[i].body;
+        if (pls[i].type == PL_NOTIFY && b.size() >= 4 && get16(b.data() + 2) < N_FIRST_STATUS) {
+            fail("rekey of the %s SA rejected by the ePDG (notify %u)",
+                 rekey_ == REKEY_IKE ? "IKE" : "Child", get16(b.data() + 2));
+            return;
+        } else if (pls[i].type == PL_KE && b.size() == 4 + 256 && get16(b.data()) == 14) {
+            ke.assign(b.begin() + 4, b.end());
+        } else if (pls[i].type == PL_NONCE) {
+            nonce_r = b;
+        } else if (pls[i].type == PL_SA) {
+            sa = b;
+        }
+    }
+    bool with_ke = rekey_ == REKEY_IKE || rekey_pfs_;
+    SwuBytes shared;
+    if (nonce_r.size() < 16 || (with_ke && (ke.empty() || !dh_compute(&ke, rekey_dh_priv_, shared)))) {
+        fail("rekey response without usable %s", with_ke ? "KE/nonce (MODP-2048 expected)" : "nonce");
+        return;
+    }
+
+    std::vector<Payload> del(1);
+    del[0].type = PL_DELETE;
+
+    if (rekey_ == REKEY_IKE) {
+        /* SA body: proposal header (8), then the ePDG's new SPI */
+        if (sa.size() < 16 || sa[5] != 1 || sa[6] != 8) {
+            fail("IKE SA rekey response without the ePDG's new SPI");
+            return;
+        }
+        memcpy(rekey_spi_r_, &sa[8], 8);
+        rekey_keymat_ = swu_rekeyed_ike_keymat(sk_d_, shared, rekey_nonce_, nonce_r,
+                                               rekey_spi_i_, rekey_spi_r_);
+        /* The old IKE SA goes first, while its keys are still the current
+         * ones; rekey_done() then moves to the new IKE SA. */
+        put8(del[0].body, 1);
+        put8(del[0].body, 0);
+        put16(del[0].body, 0);
+        rekey_ = REKEY_IKE_DELETE;
+    } else {
+        if (sa.size() < 12 || sa[5] != 3 || sa[6] != 4) {
+            fail("Child SA rekey response without the ePDG's new SPI");
+            return;
+        }
+        old_child_spi_i_ = child_spi_i_;
+        old_child_spi_r_ = child_spi_r_;
+        child_spi_i_ = rekey_child_spi_i_;
+        child_spi_r_ = get32(&sa[8]);
+        rekey_keymat_ = swu_child_keymat(sk_d_, shared, rekey_nonce_, nonce_r);
+        /* Same reqid: the policies stay, and the kernel sends on the newer SA */
+        int rc = install_child_sas();
+        rekey_keymat_.clear();
+        if (rc < 0) {
+            fail("cannot install the rekeyed Child SA in the kernel");
+            return;
+        }
+        /* Delete names the SPI we received on (RFC 7296 §1.4.1) */
+        put8(del[0].body, 3);
+        put8(del[0].body, 4);
+        put16(del[0].body, 1);
+        put32(del[0].body, old_child_spi_i_);
+        rekey_ = REKEY_CHILD_DELETE;
+    }
+    send_request(EXCH_INFORMATIONAL, del, true);
+}
+
+/* The Delete for the replaced SA is answered, or the ePDG never answered it */
+void SwuSession::rekey_done()
+{
+    if (rekey_ == REKEY_IKE_DELETE) {
+        SwuBytes *keys[] = { &sk_d_, &sk_ai_, &sk_ar_, &sk_ei_, &sk_er_, &sk_pi_, &sk_pr_ };
+        for (int i = 0; i < 7; i++) {
+            keys[i]->assign(rekey_keymat_.begin() + i * 32, rekey_keymat_.begin() + (i + 1) * 32);
+        }
+        memcpy(spi_i_, rekey_spi_i_, 8);
+        memcpy(spi_r_, rekey_spi_r_, 8);
+        /* Message IDs start again at 0 in both directions (RFC 7296 §2.2) */
+        next_msgid_ = 0;
+        last_peer_msgid_ = 0xffffffff;
+        last_peer_reply_.clear();
+        LOG_MSG("SWu %s: IKE SA rekeyed\n", cfg_.identity.c_str());
+    } else {
+        const char *local = outer_local_.c_str(), *epdg = cfg_.epdg.c_str();
+        xfrm_del_sa(local, epdg, old_child_spi_r_, 0);
+        xfrm_del_sa(epdg, local, old_child_spi_i_, 0);
+        old_child_spi_i_ = old_child_spi_r_ = 0;
+        LOG_MSG("SWu %s: Child SA rekeyed%s\n", cfg_.identity.c_str(),
+                rekey_pfs_ ? " with a new key exchange" : "");
+    }
+    rekey_keymat_.clear();
+    rekey_dh_priv_.clear();
+    rekey_ = REKEY_NONE;
+    state_ = SWU_ESTABLISHED;
 }
 
 void SwuSession::on_request(uint8_t exchange, uint32_t msgid, uint8_t first,
@@ -1888,7 +2153,7 @@ void SwuSession::on_request(uint8_t exchange, uint32_t msgid, uint8_t first,
             deleted = deleted || pls[i].type == PL_DELETE;
         }
     } else {
-        /* CREATE_CHILD_SA: rekeying is not supported */
+        /* CREATE_CHILD_SA from the ePDG: only this side rekeys */
         Payload p;
         p.type = PL_NOTIFY;
         p.body = notify_body(N_NO_ADDITIONAL_SAS);
@@ -2092,6 +2357,56 @@ TEST(Swu, ApplyPpkMatchesIndependentValues) {
     EXPECT_EQ(unhex("4539995e124c61583b8962f404ae6e56430e90fb78ce720e016b2af73be13afd"), sk_d);
     EXPECT_EQ(unhex("713494150ee9f17b324ee01e50c448d255660c516c9886cca58ca5b26448de1b"), sk_pi);
     EXPECT_EQ(unhex("ce5d24482d6c5e06c64dc66c722e4e222b10194071fd57128d2e008e301f1d3d"), sk_pr);
+}
+
+/* Rekeying has no test vectors in RFC 7296. The expected values were
+ * computed with Python's hmac, independently of this file. A UE and an ePDG
+ * that derive different keys both see the rekey succeed and then cannot
+ * read each other: IKE requests time out, or ESP is dropped. */
+static void rekey_inputs(SwuBytes &shared, uint8_t spi_i[8], uint8_t spi_r[8])
+{
+    for (int i = 0; i < 16; i++) {
+        shared.push_back(i);
+    }
+    for (int i = 0; i < 8; i++) {
+        spi_i[i] = 0x11 + i;
+        spi_r[i] = 0x21 + i;
+    }
+}
+
+/* RFC 7296 section 2.18: the new IKE SA's keys come from the old SK_d, the
+ * new shared secret, the new nonces and the new SPIs */
+TEST(Swu, RekeyedIkeKeymatMatchesIndependentValues) {
+    SwuBytes shared, sk_d(32, 1), ni(32, 0xa5), nr(32, 0x5a);
+    uint8_t spi_i[8], spi_r[8];
+    rekey_inputs(shared, spi_i, spi_r);
+    SwuBytes km = swu_rekeyed_ike_keymat(sk_d, shared, ni, nr, spi_i, spi_r);
+    ASSERT_EQ(7u * 32, km.size());
+    EXPECT_EQ(unhex("f0fef63855f9412a48547db45cbcca92cc937b2a5c999a616755c8f7687a2d74"),
+              SwuBytes(km.begin(), km.begin() + 32));           /* SK_d */
+    EXPECT_EQ(unhex("bb511f75dda2a5fc84aa1dd8f568d592c0b91919dffb9798230aeac7a1ecaf7c"),
+              SwuBytes(km.begin() + 192, km.end()));            /* SK_pr */
+    /* a swapped SPI pair gives other keys */
+    EXPECT_NE(km, swu_rekeyed_ike_keymat(sk_d, shared, ni, nr, spi_r, spi_i));
+}
+
+/* RFC 7296 section 2.17: KEYMAT = prf+(SK_d, Ni | Nr), and with a new key
+ * exchange prf+(SK_d, g^ir (new) | Ni | Nr) */
+TEST(Swu, ChildKeymatMatchesIndependentValues) {
+    SwuBytes shared, sk_d(32, 1), ni(32, 0xa5), nr(32, 0x5a);
+    uint8_t spi_i[8], spi_r[8];
+    rekey_inputs(shared, spi_i, spi_r);
+    SwuBytes km = swu_child_keymat(sk_d, SwuBytes(), ni, nr);
+    ASSERT_EQ(4u * 32, km.size());
+    EXPECT_EQ(unhex("8835991b24e544d621f3cb8347bf415dc76e9da4d4cce5a4e8b3dc859b5d9322"),
+              SwuBytes(km.begin(), km.begin() + 32));           /* initiator's encryption key */
+    EXPECT_EQ(unhex("b88fce52daae9301af95ac58bbf65afb3a0be5c317ca02641517fcc061693c21"),
+              SwuBytes(km.begin() + 96, km.end()));             /* responder's integrity key */
+    SwuBytes pfs = swu_child_keymat(sk_d, shared, ni, nr);
+    EXPECT_EQ(unhex("121f6344081d7b8529ff844ffe890b69f97137cb83b278a6a686aa1d97085483"),
+              SwuBytes(pfs.begin(), pfs.begin() + 32));
+    EXPECT_EQ(unhex("4929c42d7367790a2d5e6c236e126bc16e9b3b9642709e43f710c5d5e4bcb025"),
+              SwuBytes(pfs.begin() + 96, pfs.end()));
 }
 
 /* The key container of ETSI GS QKD 014 clause 6.3, as in its example */

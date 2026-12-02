@@ -372,6 +372,7 @@ protected:
     SwuSession    *swu;
     bool           swu_wait;        /* attach or detach in progress */
     bool           swu_detaching;
+    bool           swu_rekeying;
     unsigned int   swu_wake;
     bool           swu_settle();
 #endif

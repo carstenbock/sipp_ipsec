@@ -109,7 +109,7 @@
 <!ELEMENT CallLengthRepartition EMPTY >
 <!ATTLIST CallLengthRepartition value CDATA #REQUIRED >
 
-<!ELEMENT action ( add | assign | assignstr | closecon | divide | ereg | error | exec | gettimeofday | index | insert | ipsec_setup | ipsec_teardown | jump | log | lookup | multiply | pauserestore | replace | rtp_dtmf | rtp_echo | rtp_stats | sample | setdest | s6a_auth | s6a_purge | s6a_update_location | s6a_wait_cancel | s8_create_session | s8_delete_session | s8_wait_bearer | strcmp | subtract | swu_attach | swu_detach | test | todouble | trim | urldecode | urlencode | verifyauth | warning )+ >
+<!ELEMENT action ( add | assign | assignstr | closecon | divide | ereg | error | exec | gettimeofday | index | insert | ipsec_setup | ipsec_teardown | jump | log | lookup | multiply | pauserestore | replace | rtp_dtmf | rtp_echo | rtp_stats | sample | setdest | s6a_auth | s6a_purge | s6a_update_location | s6a_wait_cancel | s8_create_session | s8_delete_session | s8_wait_bearer | strcmp | subtract | swu_attach | swu_detach | swu_rekey | test | todouble | trim | urldecode | urlencode | verifyauth | warning )+ >
 
 <!-- BEGIN actions -->
 
@@ -279,6 +279,9 @@
 <!ATTLIST swu_attach ppk_fallback (true|false) "false" >
 <!ATTLIST swu_attach ppk_source (static|qkd014) "static" >
 <!ELEMENT swu_detach EMPTY >
+<!ELEMENT swu_rekey EMPTY >
+<!ATTLIST swu_rekey sa (child|ike) "child" >
+<!ATTLIST swu_rekey pfs (true|false) "false" >
 
 <!ELEMENT s8_create_session EMPTY >
 <!ATTLIST s8_create_session imsi CDATA #REQUIRED >

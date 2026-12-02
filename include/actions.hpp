@@ -105,6 +105,7 @@ public:
 #ifdef USE_SWU
         E_AT_SWU_ATTACH,
         E_AT_SWU_DETACH,
+        E_AT_SWU_REKEY,
 #endif
 #ifdef USE_S8
         E_AT_S8_CREATE_SESSION,

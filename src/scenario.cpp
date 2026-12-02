@@ -1674,6 +1674,13 @@ void scenario::parseAction(CActions *actions)
             tmpAction->setActionType(CAction::E_AT_SWU_ATTACH);
         } else if(!strcmp(actionElem, "swu_detach")) {
             tmpAction->setActionType(CAction::E_AT_SWU_DETACH);
+        } else if(!strcmp(actionElem, "swu_rekey")) {
+            /* Slot 0: "<sa>;<pfs>" */
+            std::string slot = xp_get_value("sa") ? xp_get_value("sa") : "child";
+            slot += ";";
+            slot += xp_get_value("pfs") ? xp_get_value("pfs") : "false";
+            tmpAction->setMessage(slot.c_str(), 0);
+            tmpAction->setActionType(CAction::E_AT_SWU_REKEY);
 #endif
 #ifdef USE_S8
         } else if(!strcmp(actionElem, "s8_create_session") ||
