@@ -319,6 +319,14 @@ protected:
 #ifdef USE_IPSEC
     /* IPSec state for VoLTE IMS registration */
     IPSecParams    ipsec_params;
+    /* Re-authentication (3GPP TS 33.203 clause 7.4): the set of SAs a
+     * re-REGISTER offers while ipsec_params is in use, with new SPIs and a
+     * new protected client port. A 401 with <ipsec_setup/> makes it pending
+     * (ipsec_reauth); the [authentication] of the next REGISTER installs it
+     * and drops the old set. Without a challenge it is offered again. */
+    IPSecParams    ipsec_next;
+    bool           ipsec_reauth;
+    int            ipsec_reauth_switch();
     IPSecManager  *ipsec_manager;
     char         * security_server_value;
     SIPpSocket    *ipsec_socket;

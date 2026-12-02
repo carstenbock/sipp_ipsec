@@ -1264,6 +1264,8 @@ void call::init(scenario *call_scenario, SIPpSocket *socket, struct sockaddr_sto
 
 #ifdef USE_IPSEC
     memset(&ipsec_params, 0, sizeof(ipsec_params));
+    memset(&ipsec_next, 0, sizeof(ipsec_next));
+    ipsec_reauth = false;
     ipsec_manager = nullptr;
     security_server_value = nullptr;
     ipsec_socket = nullptr;
@@ -1566,6 +1568,7 @@ call::~call()
     /* Only now are both protected ports unbound; releasing earlier would let
      * the next call get a port that is still in use. */
     IPSecManager::release_local_ports(ipsec_params);
+    IPSecManager::release_local_ports(ipsec_next);
 #endif
 #ifdef USE_SWU
     delete swu;
@@ -3498,7 +3501,10 @@ std::string call::buildSendingMessage(SendingMessage *src, int P_index, char *sc
             int port;
 #ifdef USE_IPSEC
             bool server = comp->type == E_Message_Protected_Server_Port;
-            int protected_port = server ? ipsec_params.port_us : ipsec_params.port_uc;
+            /* Answering a challenged re-registration: the request leaves
+             * from the client port of the new set (ipsec_reauth_switch()) */
+            int protected_port = server ? ipsec_params.port_us
+                                 : ipsec_reauth ? ipsec_next.port_uc : ipsec_params.port_uc;
             if (ipsec_params.state >= IPSEC_STATE_ACTIVE && protected_port != 0) {
                 port = protected_port;
             } else
@@ -3822,9 +3828,25 @@ std::string call::buildSendingMessage(SendingMessage *src, int P_index, char *sc
                     ipsec_manager->allocate_local_params(ipsec_params);
                 }
             }
+            /* A REGISTER over established SAs is a re-registration: it
+             * offers a new set, with new SPIs and a new protected client
+             * port; the protected server port stays (3GPP TS 33.203 clause
+             * 7.4). With the ports of the set in use, a P-CSCF that
+             * challenges the request cannot keep that set next to the new
+             * one, and the 401 does not reach the UE (helm KI-383). */
+            IPSecParams *offer = &ipsec_params;
+            if (ipsec_enabled && ipsec_manager && ipsec_params.state >= IPSEC_STATE_ACTIVE) {
+                if (ipsec_next.state < IPSEC_STATE_PARAMS_ALLOCATED &&
+                        ipsec_manager->allocate_local_params(ipsec_next, 0, ipsec_params.port_us) < 0) {
+                    memset(&ipsec_next, 0, sizeof(ipsec_next));
+                }
+                if (ipsec_next.state >= IPSEC_STATE_PARAMS_ALLOCATED) {
+                    offer = &ipsec_next;
+                }
+            }
             char sec_client_buf[1024];
-            if (ipsec_params.state >= IPSEC_STATE_PARAMS_ALLOCATED) {
-                int len = build_security_client_header(ipsec_params, sec_client_buf, sizeof(sec_client_buf));
+            if (offer->state >= IPSEC_STATE_PARAMS_ALLOCATED) {
+                int len = build_security_client_header(*offer, sec_client_buf, sizeof(sec_client_buf));
                 if (len > 0)
                     out += sec_client_buf;
             }
@@ -4105,7 +4127,12 @@ std::string call::buildSendingMessage(SendingMessage *src, int P_index, char *sc
 
 #ifdef USE_IPSEC
         if (answered && ipsec_enabled && ck_ptr && ik_ptr) {
-            if (ipsec_manager) {
+            if (ipsec_manager && ipsec_reauth) {
+                ipsec_manager->set_keys(ipsec_next, out_ck, out_ik);
+                if (ipsec_reauth_switch() < 0) {
+                    auth_error = "IPSec SAs of the re-authentication could not be set up";
+                }
+            } else if (ipsec_manager) {
                 ipsec_manager->set_keys(ipsec_params, out_ck, out_ik);
                 if (ipsec_params.state == IPSEC_STATE_PARAMS_ALLOCATED) {
                     if (ipsec_activate_sas() < 0) {
@@ -6943,6 +6970,22 @@ public:
         ipsec_params.port_ps = port_ps;
         ipsec_params.state = IPSEC_STATE_ACTIVE;
     }
+    void set_ipsec_spis(unsigned spi_uc, unsigned spi_us)
+    {
+        ipsec_params.spi_uc = spi_uc;
+        ipsec_params.spi_us = spi_us;
+        strcpy(ipsec_params.algos.aalg, "hmac-sha-1-96");
+        strcpy(ipsec_params.algos.ealg, "null");
+        if (!ipsec_manager) {
+            ipsec_manager = new IPSecManager();   /* no init(): no kernel in a unit test */
+        }
+    }
+    void set_ipsec_reauth_pending(int port_uc)
+    {
+        ipsec_next.port_uc = port_uc;
+        ipsec_next.state = IPSEC_STATE_PARAMS_ALLOCATED;
+        ipsec_reauth = true;
+    }
 #endif
     void set_retransmission_state(const char *msg, int index, int len, unsigned int retrans_at)
     {
@@ -7350,6 +7393,56 @@ TEST(create_sending_message, protected_server_port_is_port_s) {
     EXPECT_NE(nullptr, strstr(out, "Via: SIP/2.0/UDP 10.0.0.1:32769;"));
     EXPECT_NE(nullptr, strstr(out, "Contact: <sip:ue@10.0.0.1:32769>"));
     EXPECT_NE(nullptr, strstr(out, "X-Ports: 32768 6100 32771\r\n"));
+}
+
+/* 3GPP TS 33.203 clause 7.4: a re-REGISTER offers a new set of SAs, with
+ * new SPIs and a new protected client port, and keeps the protected server
+ * port. A P-CSCF that challenges it can then hold the set in use next to the
+ * new one and send the 401 over the old SAs. A UE that offered the ports in
+ * use again lost its SAs at the 401 and never saw it (helm KI-383). */
+TEST(create_sending_message, re_register_offers_a_new_set_on_the_same_server_port) {
+    const int saved_min = ipsec_port_min, saved_max = ipsec_port_max;
+    const bool saved_enabled = ipsec_enabled;
+    ipsec_enabled = true;
+    ipsec_port_min = 40000;
+    ipsec_port_max = 40099;
+    {
+        mockcall test_call(false);
+        test_call.set_ipsec_active(32768, 32769, 6100);
+        test_call.set_ipsec_spis(1111, 2222);
+        SendingMessage msg(main_scenario,
+                           "REGISTER sip:ims SIP/2.0\nSecurity-Client: [security_client]\n\n", true);
+        std::string first = test_call.createSendingMessage(&msg, -1);
+        unsigned spi_c = 0, spi_s = 0, port_c = 0, port_s = 0;
+        const char *spis = strstr(first.c_str(), "spi-c=");
+        const char *ports = strstr(first.c_str(), "port-c=");
+        ASSERT_NE(nullptr, spis) << first;
+        ASSERT_NE(nullptr, ports) << first;
+        ASSERT_EQ(2, sscanf(spis, "spi-c=%u;spi-s=%u", &spi_c, &spi_s)) << first;
+        ASSERT_EQ(2, sscanf(ports, "port-c=%u;port-s=%u", &port_c, &port_s)) << first;
+        EXPECT_EQ(32769u, port_s);
+        EXPECT_NE(32768u, port_c);
+        EXPECT_TRUE(port_c >= 40000 && port_c <= 40099) << port_c;
+        EXPECT_NE(1111u, spi_c);
+        EXPECT_NE(2222u, spi_s);
+        /* not challenged: the next re-REGISTER offers the same new set */
+        EXPECT_EQ(first, std::string(test_call.createSendingMessage(&msg, -1)));
+    }
+    ipsec_port_min = saved_min;
+    ipsec_port_max = saved_max;
+    ipsec_enabled = saved_enabled;
+}
+
+/* The REGISTER that answers the 401 of a re-authentication leaves from the
+ * client port of the new set; the server port in Contact and Via stays. */
+TEST(create_sending_message, challenged_re_register_uses_the_new_client_port) {
+    mockcall test_call(false);
+    test_call.set_ipsec_active(32768, 32769, 6100);
+    test_call.set_ipsec_reauth_pending(40007);
+    SendingMessage msg(main_scenario,
+                       "REGISTER sip:ims SIP/2.0\nX-Ports: [local_port] [protected_server_port]\n\n", true);
+    const char *out = test_call.createSendingMessage(&msg, -1);
+    EXPECT_NE(nullptr, strstr(out, "X-Ports: 40007 32769\r\n")) << out;
 }
 
 /* Before the SAs are up (the unprotected first REGISTER) there is no
@@ -8213,6 +8306,11 @@ int call::ipsec_setup_sas(const char *msg)
         }
     }
 
+    /* A 401 to a REGISTER that was sent over established SAs: the
+     * Security-Server belongs to the set that REGISTER offered. */
+    IPSecParams &p = (ipsec_params.state >= IPSEC_STATE_ACTIVE &&
+                      ipsec_next.state >= IPSEC_STATE_PARAMS_ALLOCATED) ? ipsec_next : ipsec_params;
+
     /* If params not yet allocated, do it now */
     if (ipsec_params.state < IPSEC_STATE_PARAMS_ALLOCATED) {
         if (ipsec_manager->allocate_local_params(ipsec_params) < 0) {
@@ -8251,7 +8349,7 @@ int call::ipsec_setup_sas(const char *msg)
     security_server_value = strdup(sec_server);
 
     /* Parse the P-CSCF parameters */
-    if (parse_security_server_header(sec_server, ipsec_params) < 0) {
+    if (parse_security_server_header(sec_server, p) < 0) {
         WARNING("Failed to parse Security-Server header");
         return -1;
     }
@@ -8262,26 +8360,26 @@ int call::ipsec_setup_sas(const char *msg)
     if (tunnel_ip()) {
         /* VoWiFi: the IMS SAs run between the address the ePDG assigned and
          * the P-CSCF it named, nested inside the SWu tunnel. */
-        snprintf(ipsec_params.local_ip, sizeof(ipsec_params.local_ip), "%s", tunnel_ip());
+        snprintf(p.local_ip, sizeof(p.local_ip), "%s", tunnel_ip());
     } else if (peripsocket) {
         /* -t ui: the SAs and the protected sockets belong to this call's
          * address from the injection file, not to the process-wide one. */
         const std::string peripaddr = getFieldFromInputFile(ip_file, peripfield, nullptr);
-        snprintf(ipsec_params.local_ip, sizeof(ipsec_params.local_ip), "%s", peripaddr.c_str());
+        snprintf(p.local_ip, sizeof(p.local_ip), "%s", peripaddr.c_str());
     } else {
-        snprintf(ipsec_params.local_ip, sizeof(ipsec_params.local_ip), "%s", local_ip.c_str());
+        snprintf(p.local_ip, sizeof(p.local_ip), "%s", local_ip.c_str());
     }
-    snprintf(ipsec_params.remote_ip, sizeof(ipsec_params.remote_ip), "%s", remote_ip.c_str());
+    snprintf(p.remote_ip, sizeof(p.remote_ip), "%s", remote_ip.c_str());
     if (tunnel_pcscf()) {
-        snprintf(ipsec_params.remote_ip, sizeof(ipsec_params.remote_ip), "%s", tunnel_pcscf());
+        snprintf(p.remote_ip, sizeof(p.remote_ip), "%s", tunnel_pcscf());
     }
 #ifdef USE_SWU
     /* Only SWu needs the IMS SAs nested in a tunnel SA: GTP-U encapsulation
      * happens after the kernel has applied the transport-mode ESP. */
     if (swu && tunnel_ip()) {
-        snprintf(ipsec_params.tun_local, sizeof(ipsec_params.tun_local), "%s", swu->outer_local());
-        snprintf(ipsec_params.tun_remote, sizeof(ipsec_params.tun_remote), "%s", swu->outer_remote());
-        ipsec_params.tun_reqid = swu->reqid();
+        snprintf(p.tun_local, sizeof(p.tun_local), "%s", swu->outer_local());
+        snprintf(p.tun_remote, sizeof(p.tun_remote), "%s", swu->outer_remote());
+        p.tun_reqid = swu->reqid();
     }
 #endif
 #pragma GCC diagnostic pop
@@ -8292,12 +8390,18 @@ int call::ipsec_setup_sas(const char *msg)
      * SYN is dropped unseen and it waits for a timeout, with these the
      * kernel answers (a reset, as SIPp listens on UDP only) and the P-CSCF
      * can fall back to UDP at once. */
-    ipsec_params.proto = 0;
+    p.proto = 0;
+
+    if (&p == &ipsec_next) {
+        /* installed, and the old set dropped, by the [authentication] of
+         * the REGISTER that answers this challenge */
+        ipsec_reauth = true;
+    }
 
     LOG_MSG("IPSec params parsed: remote spi-c=%u spi-s=%u port-c=%u port-s=%u "
             "(SA creation deferred until AKA key derivation)\n",
-            ipsec_params.spi_pc, ipsec_params.spi_ps,
-            ipsec_params.port_pc, ipsec_params.port_ps);
+            p.spi_pc, p.spi_ps,
+            p.port_pc, p.port_ps);
 
     return 0;
 }
@@ -8330,6 +8434,63 @@ int call::ipsec_activate_sas()
     LOG_MSG("IPSec SAs activated: sending from port %d to P-CSCF port %d\n",
             ipsec_params.port_uc, ipsec_params.port_ps);
 
+    return 0;
+}
+
+/*
+ * Re-authentication (3GPP TS 33.203 clause 7.4): the challenge is answered
+ * over the new set of SAs, from its new protected client port. The old set
+ * goes at once: nothing of this call is under way on it.
+ */
+int call::ipsec_reauth_switch()
+{
+    ipsec_reauth = false;
+    if (!ipsec_manager || ipsec_next.state < IPSEC_STATE_PARAMS_ALLOCATED) {
+        return -1;
+    }
+    if (ipsec_manager->setup_security_associations(ipsec_next) < 0) {
+        WARNING("Failed to set up the IPSec SAs of the re-authentication");
+        return -1;
+    }
+
+    close_tcp_socket();
+    SIPpSocket *sock = SIPpSocket::new_sipp_ipsec_socket(
+        use_ipv6, transport, ipsec_next.port_uc,
+        (peripsocket || tunnel_ip()) ? ipsec_next.local_ip : nullptr);
+    if (sock && transport == T_TCP) {
+        struct sockaddr_storage dest;
+        memcpy(&dest, &call_peer, sizeof(dest));
+        sockaddr_update_port(&dest, ipsec_next.port_ps);
+        if (sock->connect(&dest) < 0) {
+            sock->close();
+            sock = nullptr;
+        }
+    }
+    if (!sock) {
+        WARNING("Failed to create the IPSec socket on port %d for the re-authentication",
+                ipsec_next.port_uc);
+        ipsec_manager->teardown_security_associations(ipsec_next);
+        return -1;
+    }
+    if (call_socket) {
+        dissociate_socket()->close();
+    }
+    ipsec_socket = sock;
+    associate_socket(sock);
+
+    ipsec_manager->teardown_security_associations(ipsec_params);
+    /* the protected server port and its sockets stay */
+    ipsec_next.pooled_us = ipsec_params.pooled_us;
+    ipsec_params.pooled_us = false;
+    IPSecManager::release_local_ports(ipsec_params);
+    ipsec_params = ipsec_next;
+    memset(&ipsec_next, 0, sizeof(ipsec_next));
+
+    sockaddr_update_port(&call_peer, ipsec_params.port_ps);
+    call_port = ipsec_params.port_uc;
+    ipsec_params.state = IPSEC_STATE_ACTIVE;
+    LOG_MSG("IPSec SAs replaced after a re-authentication: sending from port %d to P-CSCF port %d\n",
+            ipsec_params.port_uc, ipsec_params.port_ps);
     return 0;
 }
 

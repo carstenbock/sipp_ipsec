@@ -144,6 +144,34 @@ Two new scenario actions are available inside ``<action>`` blocks:
     up when the call is destroyed.
 
 
+Re-authentication
+`````````````````
+
+A network may authenticate a registered UE again and answer a
+re-REGISTER with a ``401`` (3GPP TS 33.203 clause 6.1.4). The UE then
+gets a new set of Security Associations, while the old one is still in
+use (clause 7.4). SIPp follows that without anything special in the
+scenario:
+
+- A REGISTER sent over established SAs offers a new set in
+  ``[security_client]``: new SPIs and a new protected client port from
+  the port pool; the protected server port stays. With the ports in use
+  offered again, a P-CSCF cannot keep the old set next to the new one,
+  and its ``401`` does not reach the UE.
+- A ``401`` to that REGISTER with ``<ipsec_setup />`` (and
+  ``auth="true"``) takes the ``Security-Server`` for the new set.
+- The ``[authentication]`` of the next REGISTER installs the new SAs,
+  moves the call to the new client port (``[local_port]`` is that port
+  already in this request) and deletes the old set.
+- Without a ``401`` nothing changes: the ``200`` comes over the SAs in
+  use, and the next re-REGISTER offers the same new set again.
+
+So a re-registration that may be challenged is written as: the
+REGISTER, an optional ``recv`` of ``401`` with ``<ipsec_setup />`` that
+jumps to a second, identical REGISTER, and the ``200``. Each UE needs
+one more port of the ``-ipsec_port_min`` / ``-ipsec_port_max`` range
+than without re-registrations: three instead of two.
+
 Security Associations
 `````````````````````
 
