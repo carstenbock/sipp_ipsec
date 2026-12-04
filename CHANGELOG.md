@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Scenarios `vowifi_hold_uac.xml` and `vowifi_hold_uas.xml`: a VoWiFi call in which the caller puts the callee on hold (re-INVITE, `a=sendonly`), keeps it on hold for the call duration and resumes; the callee answers the re-INVITEs the network sends it (music on hold of an MMTel-AS, resume). Written for the take-over tests of the MMTel-AS (helm ADR-0077)
 - Scenario `vowifi_conf_uac.xml`: a VoWiFi ad-hoc conference (INVITE to the conference factory, then a REFER to the focus that adds the party of CSV field 5, which runs `vowifi_uas.xml`); written for the take-over tests of the MMTel-AS (helm ADR-0077)
 - IMS IPSec: re-authentication (3GPP TS 33.203 clause 7.4). A REGISTER sent over established SAs offers a new set in `[security_client]` (new SPIs, a new protected client port, the same protected server port); a `401` with `<ipsec_setup />` and the `[authentication]` of the next REGISTER install it and delete the old set. Before, a re-REGISTER offered the ports and SPIs in use again, and a UE whose refresh was challenged lost its SAs and never saw the `401`. Each UE takes three ports of the IPSec port range instead of two.
 - SWu: `<swu_rekey sa="child|ike" pfs="true|false"/>` rekeys the tunnel's Child SA (with a new MODP-2048 key exchange if `pfs`) or its IKE SA with `CREATE_CHILD_SA` (RFC 7296 sections 1.3.2, 1.3.3, 2.8) and deletes what was replaced. The call waits for the answers and fails when the ePDG rejects the rekey.
