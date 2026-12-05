@@ -3844,6 +3844,7 @@ std::string call::buildSendingMessage(SendingMessage *src, int P_index, char *sc
                     offer = &ipsec_next;
                 }
             }
+            ipsec_bind_protected_sockets_early();
             char sec_client_buf[1024];
             if (offer->state >= IPSEC_STATE_PARAMS_ALLOCATED) {
                 int len = build_security_client_header(*offer, sec_client_buf, sizeof(sec_client_buf));
@@ -3859,6 +3860,35 @@ std::string call::buildSendingMessage(SendingMessage *src, int P_index, char *sc
                 if (len > 0)
                     out += sec_verify_buf;
             }
+            break;
+        }
+        case E_Message_IPSec_Port_UC:
+        case E_Message_IPSec_Port_US: {
+            /* The UE's protected ports as plain numbers, for Contact URIs:
+             * real UEs keep the same Contact in the initial and protected
+             * REGISTER, and the P-CSCF keys its security context on that
+             * contact. Allocate lazily like [security_client]
+             * so the initial REGISTER can already advertise the port. */
+            if (ipsec_params.state < IPSEC_STATE_PARAMS_ALLOCATED && ipsec_enabled) {
+                if (!ipsec_manager) {
+                    ipsec_manager = new IPSecManager();
+                    ipsec_manager->init();
+                }
+                if (ipsec_manager) {
+                    ipsec_manager->allocate_local_params(ipsec_params);
+                }
+            }
+            uint16_t port = (comp->type == E_Message_IPSec_Port_UC)
+                                ? ipsec_params.port_uc
+                                : ipsec_params.port_us;
+            if (ipsec_params.state >= IPSEC_STATE_PARAMS_ALLOCATED) {
+                out += std::to_string(port);
+            } else {
+                /* No IPsec (or allocation failed): keep the plain local port
+                 * so the message stays well-formed. */
+                out += std::to_string(call_port);
+            }
+            ipsec_bind_protected_sockets_early();
             break;
         }
 #endif
@@ -8496,9 +8526,15 @@ int call::ipsec_reauth_switch()
 
 void call::ipsec_teardown_sas()
 {
-    /* Its port is the protected client port */
+    /* A TCP connection made before goes unprotected: close it so the next
+     * request over TCP makes one from the protected client port. */
     close_tcp_socket();
-    if (ipsec_manager && ipsec_params.state >= IPSEC_STATE_SA_ESTABLISHED) {
+    /* Also when SA creation failed part way: whatever got created must be
+     * removed, or it breaks the next registration with the same ports. But
+     * only once ipsec_setup parsed a Security-Server: before that the remote
+     * IP is unknown and a teardown would only produce noise. */
+    if (ipsec_manager && ipsec_params.state >= IPSEC_STATE_PARAMS_ALLOCATED
+        && ipsec_params.remote_ip[0]) {
         ipsec_manager->teardown_security_associations(ipsec_params);
     }
     if (ipsec_server_socket) {
@@ -8518,33 +8554,84 @@ void call::ipsec_teardown_sas()
     }
 }
 
-int call::ipsec_rebind_socket()
+/*
+ * Bind the protected ports before the initial REGISTER. The P-CSCF records
+ * the contact with the message's received IP/port; a REGISTER that arrives
+ * from any port but the protected one cannot be correlated with its tunnel
+ * (the security context lookup falls through), so no integrity-protected
+ * marker is added, the S-CSCF re-challenges a registration it should have
+ * accepted, and the re-challenge itself cannot be relayed. Real UEs bind
+ * port_uc/port_us before registering for the same reason.
+ *
+ * Only the sockets are bound here: call_peer stays on the unprotected
+ * P-CSCF port and the XFRM SAs are still created later by
+ * ipsec_activate_sas() when [authentication] derives CK/IK.
+ */
+void call::ipsec_bind_protected_sockets_early()
 {
     /* A TCP connection made before goes unprotected: the next request
      * over TCP makes one from the protected client port. */
     close_tcp_socket();
 
-    /*
-     * If the current socket happens to be bound to port_uc already, reuse it
-     * instead of creating a second socket on the same port (which would fail
-     * with EADDRINUSE on UDP where SO_REUSEADDR is not set).
-     * With ephemeral port allocation this branch is rarely taken.
-     */
-    if (call_socket && call_socket->ss_port == ipsec_params.port_uc) {
-        ipsec_socket = call_socket;
-    } else {
-        /* Need a new socket on a different port. Dissociate first: closing
-         * alone left this call in the old socket's owner list, a dangling
-         * pointer once the call is gone. */
+    if (!ipsec_enabled || ipsec_params.state < IPSEC_STATE_PARAMS_ALLOCATED) {
+        return;
+    }
+    if (ipsec_server_socket) {
+        return; /* already bound by an earlier message render */
+    }
+
+    /* Client socket on port_uc, replacing the plain one for this call. */
+    if (!call_socket || call_socket->ss_port != ipsec_params.port_uc) {
+        SIPpSocket *new_client = SIPpSocket::new_sipp_ipsec_socket(
+            use_ipv6, transport, ipsec_params.port_uc,
+            (peripsocket || tunnel_ip()) ? ipsec_params.local_ip : nullptr);
+        if (!new_client) {
+            WARNING("Failed to bind early IPSec socket on port %d",
+                    ipsec_params.port_uc);
+            return;
+        }
         if (call_socket) {
             dissociate_socket()->close();
         }
+        associate_socket(new_client);
+        ipsec_socket = new_client;
+        call_port = ipsec_params.port_uc;
+    }
 
-        ipsec_socket = SIPpSocket::new_sipp_ipsec_socket(
+    /* Listening socket on port_us (UE server port) for tunnel traffic. */
+    ipsec_server_socket = SIPpSocket::new_sipp_ipsec_socket(
+        use_ipv6, transport, ipsec_params.port_us,
+        (peripsocket || tunnel_ip()) ? ipsec_params.local_ip : nullptr);
+    if (!ipsec_server_socket) {
+        WARNING("Failed to bind early IPSec server socket on port %d",
+                ipsec_params.port_us);
+        return;
+    }
+    ipsec_server_socket->ss_owner = this;
+}
+
+int call::ipsec_rebind_socket()
+{
+    /*
+     * Create both protected sockets before touching the existing ones: a
+     * failure here (e.g. the protected port is held by another socket, as
+     * when two SIPp instances share a port range, or when the range overlaps
+     * net.ipv4.ip_local_port_range) must leave the call on its old socket,
+     * not hand a null call_socket to send_raw(). If the current socket
+     * happens to be bound to port_uc already, reuse it instead of creating
+     * a second socket on the same port (which would fail with EADDRINUSE on
+     * UDP where SO_REUSEADDR is not set). With ephemeral port allocation
+     * this branch is rarely taken.
+     */
+    SIPpSocket *new_client;
+    if (call_socket && call_socket->ss_port == ipsec_params.port_uc) {
+        new_client = call_socket;
+    } else {
+        new_client = SIPpSocket::new_sipp_ipsec_socket(
             use_ipv6, transport, ipsec_params.port_uc,
             (peripsocket || tunnel_ip()) ? ipsec_params.local_ip : nullptr);
 
-        if (!ipsec_socket) {
+        if (!new_client) {
             WARNING("Failed to create IPSec socket on port %d", ipsec_params.port_uc);
             return -1;
         }
@@ -8554,31 +8641,36 @@ int call::ipsec_rebind_socket()
             struct sockaddr_storage ipsec_dest;
             memcpy(&ipsec_dest, &call_peer, sizeof(ipsec_dest));
             sockaddr_update_port(&ipsec_dest, ipsec_params.port_ps);
-            if (ipsec_socket->connect(&ipsec_dest) < 0) {
+            if (new_client->connect(&ipsec_dest) < 0) {
                 WARNING("Failed to connect IPSec TCP socket to P-CSCF port %d",
                         ipsec_params.port_ps);
-                ipsec_socket->close();
-                ipsec_socket = nullptr;
+                new_client->close();
                 return -1;
             }
         }
-
-        associate_socket(ipsec_socket);
     }
 
     /*
-     * Create a listening socket on port_us (UE server port).
+     * Create a listening socket on port_us (UE server port), unless the
+     * early bind (ipsec_bind_protected_sockets_early) already made one.
      * The P-CSCF sends responses from port_pc to port_us per 3GPP TS 33.203.
      * The constructor registers with epoll/poll; incoming data is routed
      * to this call via Call-ID matching in process_message().
      */
-    ipsec_server_socket = SIPpSocket::new_sipp_ipsec_socket(
-        use_ipv6, transport, ipsec_params.port_us,
-        (peripsocket || tunnel_ip()) ? ipsec_params.local_ip : nullptr);
-
     if (!ipsec_server_socket) {
-        WARNING("Failed to create IPSec server socket on port %d", ipsec_params.port_us);
-        return -1;
+        SIPpSocket *new_server = SIPpSocket::new_sipp_ipsec_socket(
+            use_ipv6, transport, ipsec_params.port_us,
+            (peripsocket || tunnel_ip()) ? ipsec_params.local_ip : nullptr);
+
+        if (!new_server) {
+            WARNING("Failed to create IPSec server socket on port %d", ipsec_params.port_us);
+            if (new_client != call_socket) {
+                new_client->close();
+            }
+            return -1;
+        }
+        new_server->ss_owner = this;
+        ipsec_server_socket = new_server;
     }
     ipsec_server_socket->ss_owner = this;
     /* -t tn: the P-CSCF connects from its protected client port to this
@@ -8612,6 +8704,18 @@ int call::ipsec_rebind_socket()
         ipsec_server_tcp_socket->ss_listening = true;
         ipsec_server_tcp_socket->ss_owner = this;
     }
+
+    /* Both sockets exist, only now swap the old client socket out (no-op
+     * when the early bind already made call_socket the protected one).
+     * Dissociate before closing: closing alone left this call in the old
+     * socket's owner list, a dangling pointer once the call is gone. */
+    if (call_socket != new_client) {
+        if (call_socket) {
+            dissociate_socket()->close();
+        }
+        associate_socket(new_client);
+    }
+    ipsec_socket = new_client;
 
     /* Update the peer address to P-CSCF's protected server port */
     sockaddr_update_port(&call_peer, ipsec_params.port_ps);

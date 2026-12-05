@@ -66,7 +66,7 @@ static int parse_ip(const char *ip_str, xfrm_address_t *addr, uint16_t *family)
     return -1;
 }
 
-static int xfrm_send_and_recv(struct nlmsghdr *nlh)
+static int xfrm_send_and_recv(struct nlmsghdr *nlh, bool quiet = false)
 {
     char buf[XFRM_BUF_SIZE];
 
@@ -83,7 +83,9 @@ static int xfrm_send_and_recv(struct nlmsghdr *nlh)
 
     ret = mnl_cb_run(buf, ret, xfrm_seq, xfrm_portid, nullptr, nullptr);
     if (ret < 0) {
-        WARNING("xfrm netlink response error: %s", strerror(errno));
+        if (!quiet) {
+            WARNING("xfrm netlink response error: %s", strerror(errno));
+        }
         return -1;
     }
 
@@ -154,7 +156,12 @@ int xfrm_add_sa(const char *src_ip, const char *dst_ip,
     memset(buf, 0, sizeof(buf));
     nlh = mnl_nlmsg_put_header(buf);
     nlh->nlmsg_type = XFRM_MSG_NEWSA;
-    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+    /* No NLM_F_EXCL: the P-CSCF reuses its small SPI values across
+     * challenges, so a run that died uncleanly can leave an SA with the
+     * exact (src, dst, spi) tuple a later run re-registers. NEWSA then
+     * replaces that stale entry with our current keys instead of failing
+     * with EEXIST and pushing the registration out of IPSec. */
+    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
     nlh->nlmsg_seq = ++xfrm_seq;
 
     sa = (struct xfrm_usersa_info *)mnl_nlmsg_put_extra_header(nlh, sizeof(*sa));
@@ -284,7 +291,11 @@ int xfrm_del_sa(const char *src_ip, const char *dst_ip,
         mnl_attr_put(nlh, XFRMA_SRCADDR, sizeof(src_addr), &src_addr);
     }
 
-    return xfrm_send_and_recv(nlh);
+    int ret = xfrm_send_and_recv(nlh, true);
+    /* Best-effort deletes: nothing to remove is not an error. */
+    if (ret < 0 && errno == ENOENT)
+        return 0;
+    return ret;
 }
 
 /* reqid -> if_id of the SWu tunnels whose SAs belong to an XFRM interface */
@@ -496,7 +507,7 @@ int xfrm_del_tunnel_policy(const char *inner_ip, int dir, uint32_t if_id)
         mnl_attr_put_u32(nlh, XFRMA_IF_ID, if_id);
     }
 
-    return xfrm_send_and_recv(nlh);
+    return xfrm_send_and_recv(nlh, true);
 }
 
 int xfrm_add_policy(const char *src_ip, const char *dst_ip,
@@ -515,6 +526,12 @@ int xfrm_add_policy(const char *src_ip, const char *dst_ip,
         WARNING("XFRM netlink not initialized");
         return -1;
     }
+
+    /* The kernel happily keeps duplicate policies, so a run that died
+     * uncleanly leaves its policies behind and they pile up run after run.
+     * Drop our previous entry first; ENOENT and friends are expected here
+     * and ignored. */
+    xfrm_del_policy(src_ip, dst_ip, src_port, dst_port, proto, dir);
 
     if (parse_ip(src_ip, &src_addr, &src_family) < 0) {
         WARNING("Invalid source IP: %s", src_ip);
@@ -644,7 +661,11 @@ int xfrm_del_policy(const char *src_ip, const char *dst_ip,
     pol_id->sel.prefixlen_d = (src_family == AF_INET) ? 32 : 128;
     pol_id->dir = dir;
 
-    return xfrm_send_and_recv(nlh);
+    int ret = xfrm_send_and_recv(nlh, true);
+    /* Best-effort deletes: nothing to remove is not an error. */
+    if (ret < 0 && errno == ENOENT)
+        return 0;
+    return ret;
 }
 
 #endif /* USE_IPSEC */

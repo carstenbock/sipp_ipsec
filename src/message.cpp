@@ -151,6 +151,8 @@ struct KeywordMap SimpleKeywords[] = {
     {"security_client", E_Message_Security_Client },
     {"security_verify", E_Message_Security_Verify },
     {"protected_server_port", E_Message_Protected_Server_Port },
+    {"ipsec_port_uc", E_Message_IPSec_Port_UC },
+    {"ipsec_port_us", E_Message_IPSec_Port_US },
 #endif
 };
 

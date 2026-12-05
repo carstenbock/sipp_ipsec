@@ -158,6 +158,8 @@ typedef enum {
     E_Message_Security_Client,
     E_Message_Security_Verify,
     E_Message_Protected_Server_Port,
+    E_Message_IPSec_Port_UC,
+    E_Message_IPSec_Port_US,
 #endif
 } MessageCompType;
 

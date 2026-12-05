@@ -55,6 +55,8 @@ attribute on `<recv>` captures the Record-Route headers, and the
 | `volte_register.xml` | Basic IMS registration test | REGISTER/401/IPSec/REGISTER/200 + de-REGISTER |
 | `volte_uac_template.xml` | MO (Mobile Originated) call | REGISTER + INVITE + media + BYE + de-REGISTER |
 | `volte_uas_template.xml` | MT (Mobile Terminated) call | REGISTER + wait for INVITE + answer + BYE + de-REGISTER |
+| `volte_caller.xml` | Caller UE of a two-P-CSCF call (standalone, no generator) | REGISTER/401/IPSec/REGISTER/200 + INVITE (tel: URI via its own IMS core) + media + BYE + de-REGISTER |
+| `volte_callee.xml` | Callee UE of a two-P-CSCF call (standalone, no generator) | REGISTER/401/IPSec/REGISTER/200 + wait for INVITE (via its own P-CSCF) + answer + RTP echo + BYE + de-REGISTER |
 | `volte_mixed_load.xml` | CSV-driven load test | REGISTER + INVITE (from CSV) + media + BYE + de-REGISTER |
 | `volte_reregister_cycle.xml` | Registration refresh stress test | REGISTER + re-REGISTER cycle + de-REGISTER |
 | `volte_routing_probe.xml` | SBC routing validation | REGISTER + INVITE (no media) + CANCEL/BYE + de-REGISTER |
@@ -126,6 +128,53 @@ sudo ./sipp -sf sipp_scenarios/volte_uas_template.xml -ipsec \
     -p 6060 \
     192.168.1.1:5060
 ```
+
+### Caller and Callee on two P-CSCFs (no generator needed)
+
+`volte_caller.xml` and `volte_callee.xml` are fully parameterized standalone
+UE simulations: each registers through **its own** P-CSCF (the one given on
+the command line) and the INVITE is routed between them by the IMS cores via
+the tel: URI — the UEs never talk directly to each other. Run the callee
+first (it must be registered before the caller invites), then the caller.
+When both run on the same host, keep the `-p`, RTP and IPsec port ranges
+disjoint as shown:
+
+```bash
+# Terminal 1: callee UE (waits up to 3 min, then de-registers cleanly)
+sudo ./sipp -sf sipp_scenarios/volte_callee.xml -ipsec -rtp_echo \
+    -s 001010000000002 -au 001010000000002 \
+    -key key:domain ims.mnc001.mcc001.3gppnetwork.org \
+    -key key:msisdn 494034927218 \
+    -key aka_K 0x465B5CE8B199B49FAA5F0A2EE238A6BC \
+    -key aka_OP 0xCDC202D5123E20F62B6D676AC72CB318 \
+    -key aka_AMF 0x8000 \
+    -i 192.168.1.10 -p 5062 \
+    -min_rtp_port 20200 -max_rtp_port 20299 \
+    -ipsec_port_min 22000 -ipsec_port_max 22999 \
+    -trace_msg \
+    192.168.2.1:5060 -m 1
+
+# Terminal 2: caller UE (invites tel:494034927218 through its own core;
+# a different subscriber, so different AKA credentials)
+sudo ./sipp -sf sipp_scenarios/volte_caller.xml -ipsec -rtp_echo \
+    -s 001010000000001 -au 001010000000001 \
+    -key key:domain ims.mnc001.mcc001.3gppnetwork.org \
+    -key key:msisdn 494034927217 \
+    -key key:called_uri tel:494034927218 \
+    -key aka_K 0x7C35B53C1B9A29EC2F36BEA5B9C1A2AE \
+    -key aka_OP 0x7C35B53C1B9A29EC2F36BEA5B9C1A2AE \
+    -key aka_AMF 0x8000 \
+    -i 192.168.1.10 -p 5061 \
+    -min_rtp_port 20000 -max_rtp_port 20099 \
+    -ipsec_port_min 21000 -ipsec_port_max 21999 \
+    -trace_msg \
+    192.168.1.1:5060 -m 1
+```
+
+The active-call duration is a literal `<pause>` in both files (pause values
+cannot read `-key` parameters); edit it before the run if needed. Neither
+scenario does PRACK/precondition (this fork cannot build `RAck`); the callee
+answers 200 OK directly after 180 Ringing and echoes RTP.
 
 ### Routing Probe
 
